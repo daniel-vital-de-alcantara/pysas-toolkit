@@ -23,6 +23,7 @@ AUTHORING_FORMATS = {AUTHORING_FORMAT, 'pysas-task-graph-authoring-1'}
 STORED_LIMIT = 20 * 1024**2
 MAX_DEPTH = 8
 MAX_CARDS = 1000
+ACTIVE_TASK_STATES = {'PENDING', 'RUNNING', 'CANCELLING'}
 
 
 def identifier(value):
@@ -328,15 +329,64 @@ def record_scope(record):
     return record.get('graph_task_ids') or ([record['graph_task_id']] if record.get('graph_task_id') else None)
 
 
-def conflicts(commands, graph_id, ids, exclude=None, *, graph_path=None):
+def selected_task_paths(level, path, ids):
+    """Record the exact branches reserved while the run is being prepared."""
+    paths = []
+    cards = 0
+
+    def visit(nodes, prefix, selected=None):
+        nonlocal cards
+        if len(prefix) > MAX_DEPTH or not isinstance(nodes, list) or len(nodes) > 200:
+            raise ValueError('Invalid graph level or too many cards.')
+        for node in nodes:
+            if not isinstance(node, dict):
+                raise ValueError('Invalid task card.')
+            key = identifier(node.get('id'))
+            if selected is not None and key not in selected:
+                continue
+            cards += 1
+            if cards > MAX_CARDS:
+                raise ValueError('Use at most 1,000 cards across all graph levels.')
+            node_path = [*prefix, key]
+            if node.get('kind') == 'graph':
+                child = node.get('graph')
+                if not isinstance(child, dict):
+                    raise ValueError('A graph card needs an inner graph.')
+                if child.get('nodes'):
+                    visit(child['nodes'], node_path)
+                    continue
+            # Include empty graph cards so a preparation error can appear there.
+            paths.append(node_path)
+
+    visit(level.get('nodes', []), path, set(ids) if ids is not None else None)
+    return paths
+
+
+def active_task_paths(record):
+    tasks = {key: task for key, task in (record.get('tasks') or {}).items()
+             if task.get('kind') not in {'preparation', 'graph'}}
+    if tasks:
+        return {tuple(task.get('node_path') or [key]) for key, task in tasks.items()
+                if task.get('status') in ACTIVE_TASK_STATES}
+    paths = record.get('graph_preparing_paths')
+    if paths is not None:
+        return {tuple(path) for path in paths}
+    # Older active records can lack card-level state during preparation.
+    path = tuple(record.get('graph_run_path') or [])
+    ids = record_scope(record)
+    return {path} if ids is None else {(*path, key) for key in ids}
+
+
+def conflicts(commands, graph_id, ids, exclude=None, *, graph_path=None, task_paths=None):
     path = tuple(path_ids(graph_path))
-    scopes = [path] if ids is None else [(*path, key) for key in ids]
-    for c in commands:
-        if c.get('id') == exclude or c.get('action') != 'task-graph' or c.get('graph_id') != graph_id or c.get('status') not in {'RUNNING','STOPPING'}: continue
-        other_path = tuple(c.get('graph_run_path') or [])
-        other_ids = record_scope(c)
-        others = [other_path] if other_ids is None else [(*other_path,key) for key in other_ids]
-        if any(a[:len(b)] == b or b[:len(a)] == a for a in scopes for b in others): return True
+    scopes = ({path} if ids is None else {(*path, key) for key in ids}) if task_paths is None else {tuple(p) for p in task_paths}
+    for command in commands:
+        if (command.get('id') == exclude or command.get('action') != 'task-graph'
+                or command.get('graph_id') != graph_id or command.get('status') not in {'RUNNING', 'STOPPING'}):
+            continue
+        for active_path in active_task_paths(command):
+            if any(active_path[:len(scope)] == scope or scope[:len(active_path)] == active_path for scope in scopes):
+                return True
     return False
 
 

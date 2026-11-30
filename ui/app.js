@@ -94,7 +94,7 @@ if(page==="servers")renderServers();
 if(page==="tools")renderProjects();
 }
 
-async function refresh(force=false) { if(polling)return; polling=true;try{state=await api(force?"/api/state?refresh=1":"/api/state");state.commands=mergePendingStarts(state.commands);if($("error").textContent.startsWith("The local server is unavailable"))error("");syncClock(state.now);initializeSharedWork();renderRemaining();$("workspace").textContent=state.workspace;if(state.migration?.status==="WORKING")showMigration(state.migration);if(state.data_locations&&!$("data-tasks").dataset.initialized){$("data-tasks").value=state.data_locations.tasks;$("data-settings").value=state.data_locations.settings;$("data-tasks").dataset.initialized="1";}$("version").textContent=`v${state.version} · This computer only`;$("connection").textContent="Connected locally";$("connection-dot").className="online";const notices=[];if(state.startup_error)notices.push(state.startup_error);if(!state.windows)notices.push("SAS execution requires Windows with Enterprise Guide. You can use file tools and inspect history on this computer.");if(!state.openpyxl)notices.push("Install openpyxl for schedules and Excel table previews (see START_HERE.txt).");$("notice").textContent=notices.join(" ");$("notice").hidden=!notices.length;document.querySelectorAll(".sas-action").forEach(b=>b.disabled=!state.windows||b.dataset.blocked==="1");files();initializePreferences();runFlow();initializeParameters().catch(e=>{$("parameters-status").textContent=e.message;});renderIfChanged();globalThis.PySASGraph?.update(state,page);globalThis.PySASStream?.update(state,page);refreshInspector();}catch(e){$("connection").textContent="Connection lost";$("connection-dot").className="offline";error("The local server is unavailable. The app may have closed. Displayed job states may be stale.");}finally{polling=false;}}
+async function refresh(force=false) { if(polling)return; polling=true;try{state=await api(force?"/api/state?refresh=1":"/api/state");state.commands=mergePendingStarts(state.commands,true);if($("error").textContent.startsWith("The local server is unavailable"))error("");syncClock(state.now);initializeSharedWork();renderRemaining();$("workspace").textContent=state.workspace;if(state.migration?.status==="WORKING")showMigration(state.migration);if(state.data_locations&&!$("data-tasks").dataset.initialized){$("data-tasks").value=state.data_locations.tasks;$("data-settings").value=state.data_locations.settings;$("data-tasks").dataset.initialized="1";}$("version").textContent=`v${state.version} · This computer only`;$("connection").textContent="Connected locally";$("connection-dot").className="online";const notices=[];if(state.startup_error)notices.push(state.startup_error);if(!state.windows)notices.push("SAS execution requires Windows with Enterprise Guide. You can use file tools and inspect history on this computer.");if(!state.openpyxl)notices.push("Install openpyxl for schedules and Excel table previews (see START_HERE.txt).");$("notice").textContent=notices.join(" ");$("notice").hidden=!notices.length;document.querySelectorAll(".sas-action").forEach(b=>b.disabled=!state.windows||b.dataset.blocked==="1");files();initializePreferences();runFlow();initializeParameters().catch(e=>{$("parameters-status").textContent=e.message;});renderIfChanged();globalThis.PySASGraph?.update(state,page);globalThis.PySASStream?.update(state,page);refreshInspector();}catch(e){$("connection").textContent="Connection lost";$("connection-dot").className="offline";error("The local server is unavailable. The app may have closed. Displayed job states may be stale.");}finally{polling=false;}}
 async function refreshInspector(){
   if(inspectorPolling||!$("details-dialog").open||globalThis.PySASKeys?.active)return;
   inspectorPolling=true;
@@ -155,14 +155,43 @@ document.addEventListener('click',async event=>{
   }catch(e){if(status)status.textContent=e.message;else error(e.message);}finally{if(button.isConnected)button.disabled=false;}
 });
 const pendingStarts=new Map();let clientStartCounter=0;
-function mergePendingStarts(commands){const ids=new Set(commands.map(c=>c.id));return [...[...pendingStarts.values()].filter(c=>!ids.has(c.id)),...commands];}
+function mergePendingStarts(commands,fromServer=false){
+  const ids=new Set(commands.map(command=>command.id));
+  if(fromServer)for(const id of ids)pendingStarts.delete(id);
+  return [...[...pendingStarts.values()].filter(command=>!ids.has(command.id)),...commands];
+}
 async function startRun(data,options={}){
-  const clientId='pending_'+Date.now()+'_'+(++clientStartCounter),name=options.name||data.stream?.name||data.display_name||data.program||data.workbook||data.run_dir||data.action?.replace(/-/g,' ')||'Run';
-  const item={id:clientId,action:options.action||data.action||'run',name,status:'RUNNING',started:clockSeconds(),preparing:true,client_only:true,args:[],tasks:{_preparing:{key:'_preparing',kind:'preparation',name,status:'RUNNING',started:clockSeconds(),message:'Preparing run…',can_cancel_file:false}}};
-  pendingStarts.set(clientId,item);if(state)state.commands=mergePendingStarts(state.commands.filter(c=>c.id!==clientId));
-  if(options.overview!==false)navigate('overview');else render();
-  try{const result=await api(options.endpoint||'/api/submit',data);pendingStarts.delete(clientId);if(state){state.commands=state.commands.filter(c=>c.id!==clientId&&c.id!==result.id);if(result.command)state.commands.unshift(result.command);}render();await refresh();return result;}
-  catch(e){item.status='FAILED';item.preparing=false;item.message=e.message;item.finished=clockSeconds();item.elapsed=item.finished-item.started;for(const t of Object.values(item.tasks))Object.assign(t,{status:'FAILED',message:e.message,elapsed:item.elapsed});if(state)state.commands=mergePendingStarts(state.commands.filter(c=>c.id!==clientId));render();throw e;}
+  const clientId='pending_'+Date.now()+'_'+(++clientStartCounter);
+  const name=options.name||data.stream?.name||data.display_name||data.program||data.workbook||data.run_dir||data.action?.replace(/-/g,' ')||'Run';
+  const action=options.action||data.action||'run',started=clockSeconds();
+  const item={...options.graphRun,id:clientId,action,name,status:'RUNNING',started,preparing:true,client_only:true,args:[],
+    tasks:{_preparing:{key:'_preparing',kind:'preparation',name,status:'RUNNING',started,message:'Preparing run…',can_cancel_file:false}}};
+  function repaint(){
+    if(state)state.commands=mergePendingStarts(state.commands.filter(command=>command.id!==clientId));
+    render();
+    if(action==='task-graph'&&state)globalThis.PySASGraph?.update(state,page);
+  }
+  pendingStarts.set(clientId,item);
+  if(options.overview!==false){
+    if(state)state.commands=mergePendingStarts(state.commands);
+    navigate('overview');
+  }else repaint();
+  try{
+    const result=await api(options.endpoint||'/api/submit',data);
+    pendingStarts.delete(clientId);
+    // A state poll can finish out of order with Submit. Keep the reservation
+    // visible until the server publishes this ID, and retain fresher task states.
+    if(result.command&&state&&!state.commands.some(command=>command.id===result.id)){
+      pendingStarts.set(result.id,result.command);
+    }
+    repaint();
+    await refresh();
+    return result;
+  }catch(e){
+    pendingStarts.delete(clientId);
+    repaint();
+    throw e;
+  }
 }
 function formData(form) { const data=Object.fromEntries(new FormData(form));form.querySelectorAll('input[type="checkbox"]').forEach(c=>data[c.name]=c.checked);return data; }
 function runPlanSelection(data){return {program:data.program||"",initialization_mode:data.initialization_mode||"default",lib:data.initialization_mode==="override"?data.lib||"":"",use_parameters:data.use_parameters===true,...(data.use_parameters?{parameters_name:data.parameters_name,parameters_text:data.parameters_text}:{})};}

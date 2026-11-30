@@ -190,3 +190,91 @@ class NestedGraphTests(unittest.TestCase):
         leaves=[t for t in plan['tasks'] if t['kind']=='task'];self.assertEqual(len(leaves),1)
         self.assertLess(len(leaves[0]['path']),100);self.assertEqual(len(leaves[0]['node_path']),9)
         self.assertEqual(self.run_graph(folder,lambda p,s,d,**o:self.output(d))[0],0)
+
+    def test_failed_inner_branch_can_retry_while_another_branch_is_running(self):
+        import os
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import graph_worker
+        import pysas_ui as ui
+
+        value=copy.deepcopy(self.value)
+        value['nodes']=[self.group('G',nodes=[fixtures.task(k) for k in 'ABCD'],edges=[
+            {'from':'A','to':'B'},{'from':'C','to':'D'},
+        ])]
+        value['edges']=[]
+        sibling_entered=threading.Event()
+        release_sibling=threading.Event()
+        retried=[]
+        output=self.output
+
+        class SimulatedProcess:
+            stdin=None
+
+            def __init__(self,command,**options):
+                self.rc=None
+                self.thread=threading.Thread(target=self.execute,args=(Path(command[3]),Path(options['env']['PYSAS_UI_EVENTS'])),daemon=True)
+                self.thread.start()
+
+            def poll(self):
+                return self.rc
+
+            def wait(self):
+                self.thread.join()
+                return self.rc
+
+            def execute(self,folder,event_path):
+                manifest=json.loads((folder/'task-graph-plan.json').read_text(encoding='utf-8'))
+                paths={(folder/task['path']).resolve():task['node_path'] for task in manifest['tasks']}
+                mutex=threading.Lock()
+
+                def emit(event,**payload):
+                    with mutex,event_path.open('a',encoding='utf-8') as handle:
+                        handle.write(json.dumps(dict(event=event,time=time.time(),**payload))+'\n')
+
+                def runner(project,source,destination,**options):
+                    card=paths[source.parent][-1]
+                    if manifest['mode']=='graph':
+                        if card=='A':return output(destination,'SAS_ERROR','ERROR: simulated failure')
+                        if card=='C':
+                            sibling_entered.set()
+                            if not release_sibling.wait(10):raise TimeoutError('Test left the sibling branch waiting.')
+                    else:retried.append(card)
+                    return output(destination)
+
+                try:
+                    self.rc=graph_worker.execute(folder,runner,event_sink=emit)
+                finally:
+                    if self.rc is None:self.rc=1
+
+        def wait_for(predicate):
+            deadline=time.monotonic()+5
+            while time.monotonic()<deadline:
+                if predicate():return
+                time.sleep(.01)
+            self.fail('Timed out waiting for the expected graph state.')
+
+        def statuses(run_id):
+            return {tuple(task.get('node_path',[])):task['status'] for task in self.app.commands[run_id]['tasks'].copy().values()}
+
+        platform=SimpleNamespace(name='nt',environ=os.environ,path=os.path)
+        with patch('ui_launch.os',platform),patch('pysas_ui.os',platform),patch.object(ui.subprocess,'CREATE_NEW_PROCESS_GROUP',512,create=True),patch.object(ui.subprocess,'CREATE_NO_WINDOW',134217728,create=True),patch('pysas_ui.subprocess.Popen',SimulatedProcess):
+            original=self.app.launches.start(dict(action='task-graph',graph=value))
+            original_id=original['id']
+            self.assertEqual(original['command']['graph_preparing_paths'],[['G',key] for key in 'ABCD'])
+            try:
+                self.assertTrue(sibling_entered.wait(5))
+                wait_for(lambda:statuses(original_id).get(('G','B'))=='BLOCKED_DEPENDENCY')
+                self.assertEqual(statuses(original_id)[('G',)],'RUNNING')
+                self.assertEqual(statuses(original_id)[('G','A')],'SAS_ERROR')
+                for key in ['C','D']:
+                    with self.assertRaisesRegex(ValueError,'already running, preparing, or queued'):
+                        self.app.launches.start(dict(action='task-graph',graph=value,graph_path=['G'],task_id=key))
+                retry=self.app.launches.start(dict(action='task-graph',graph=value,graph_path=['G'],task_ids=['A','B']))
+                self.assertNotEqual(retry['id'],original_id)
+                wait_for(lambda:self.app.commands[retry['id']]['status']=='SUCCESS')
+                self.assertEqual(retried,['A','B'])
+                self.assertEqual(self.app.commands[original_id]['status'],'RUNNING')
+            finally:
+                release_sibling.set()
+                wait_for(lambda:not self.app.launches.working() and not self.app.processes)

@@ -47,7 +47,7 @@ function harness(t,{automatic=true}={}){
       if(url==='/api/stream-job'){const custom=jobs?.(data);if(custom)return custom;if(data.kind==='connection')return ready({egp:automatic||data.path?ref(data.path?.split('/').at(-1)||'connection.egp'):null,catalog});if(data.kind==='project')return ready({project:data.project,catalog});return ready({file:ref(data.program_id+'.sas'),program:catalog.programs.find(p=>p.id===data.program_id)});}
       if(url==='/api/stream-analyze')return {lines:data.code.split('\n').length,has_code:!!data.code.trim(),sections:[...data.code.matchAll(/section_start: (.+?);/g)].map(match=>match[1]),section_issues:[]};
       throw Error('Unexpected endpoint: '+url);
-    },startRun:async(data,options)=>{requests.push({url:'/api/submit',data:clone(data),options});host.navigate('overview');return {id:'graph-run-1'};},inspect:async id=>requests.push({url:'/inspect',id}),fileActions:({path},label)=>`<a download href="/api/download?path=${path}">Download ${label}</a><button data-copy-target='{"path":"${path}"}'>Copy file</button>`,navigate:page=>{w.document.body.classList.toggle('graph-page',page==='graph');$('page-overview').hidden=page!=='overview';$('page-graph').hidden=page!=='graph';},badge:()=>'',timer:()=>'',refresh:async()=>{},expectedText:()=>''};
+    },startRun:async(data,options)=>{requests.push({url:'/api/submit',data:clone(data),options});if(options.overview!==false)host.navigate('overview');return {id:'graph-run-1'};},inspect:async id=>requests.push({url:'/inspect',id}),fileActions:({path},label)=>`<a download href="/api/download?path=${path}">Download ${label}</a><button data-copy-target='{"path":"${path}"}'>Copy file</button>`,navigate:page=>{w.document.body.classList.toggle('graph-page',page==='graph');$('page-overview').hidden=page!=='overview';$('page-graph').hidden=page!=='graph';},badge:()=>'',timer:()=>'',refresh:async()=>{},expectedText:()=>''};
   w.PySASGraphHost=host;
   for(const filename of ['stream.js','source-cards.js','graph-layout.js','graph.js'])w.eval(fs.readFileSync(path.join(root,'ui',filename),'utf8'));
   $('page-overview').hidden=true;$('page-graph').hidden=false;w.document.body.classList.add('graph-page');w.PySASGraph.update(snapshot,'graph');
@@ -175,9 +175,9 @@ test('Shift selection supports repeated alignment, group dragging and one-step u
   $('graph-undo').click();assert.deepEqual((await save()).nodes.map(n=>[n.x,n.y]),before.nodes.map(n=>[n.x,n.y]));
 });
 
-test('full graph run opens Overview with the graph definition and no inspector',async t=>{
+test('full graph run stays on the canvas with the graph definition and no inspector',async t=>{
   const {w,$,snapshot,start,add,inline,requests}=harness(t);await start();add('A');await inline();$('graph-close-drawer').click();snapshot.windows=true;w.PySASGraph.update(snapshot,'graph');assert.equal($('graph-run').disabled,false);assert.equal($('graph-run').hidden,false);
-  $('graph-run').click();await settle(()=>requests.some(r=>r.url==='/api/submit'));const submitted=requests.find(r=>r.url==='/api/submit').data;assert.equal(submitted.action,'task-graph');assert.equal(submitted.graph.nodes.length,1);assert.equal(submitted.task_id,undefined);assert.equal($('page-overview').hidden,false);assert.equal(requests.some(r=>r.url==='/inspect'),false);
+  $('graph-run').click();await settle(()=>requests.some(r=>r.url==='/api/submit'));const submitted=requests.find(r=>r.url==='/api/submit').data;assert.equal(submitted.action,'task-graph');assert.equal(submitted.graph.nodes.length,1);assert.equal(submitted.task_id,undefined);assert.equal($('page-overview').hidden,true);assert.equal($('page-graph').hidden,false);assert.equal(requests.some(r=>r.url==='/inspect'),false);
 });
 
 test('manual task can run while another card is incomplete, but full graph remains blocked',async t=>{
@@ -239,7 +239,7 @@ test('Run selected submits exactly the chosen IDs and warns about omitted prereq
   const {w,$,click,context,selected,requests}=await selectionFixture(t);click('C');click('E',{shiftKey:true});context('E');
   assert.deepEqual(selected(),['C','E']);assert.match($('graph-context-menu').querySelector('.taskgraph-context-note').textContent,/2 unselected prerequisites/);assert.equal($('graph-run-selected').disabled,false);
   $('graph-run-selected').click();await settle(()=>requests.some(r=>r.url==='/api/submit'));const submitted=requests.find(r=>r.url==='/api/submit');
-  assert.deepEqual(submitted.data.task_ids,['C','E']);assert.equal(submitted.data.task_id,undefined);assert.equal(submitted.data.graph.nodes.length,5);assert.equal($('page-overview').hidden,false);assert.equal($('graph-context-menu').hidden,true);
+  assert.deepEqual(submitted.data.task_ids,['C','E']);assert.equal(submitted.data.task_id,undefined);assert.equal(submitted.data.graph.nodes.length,5);assert.equal($('page-overview').hidden,true);assert.equal($('page-graph').hidden,false);assert.equal($('graph-context-menu').hidden,true);
   assert.equal(requests.some(r=>r.url==='/inspect'),false);
 });
 
@@ -283,6 +283,7 @@ test('Alt H G A opens Align, A arranges, and View owns zoom; Escape walks back t
   const arranged=await save();assert.ok(arranged.nodes[0].x<arranged.nodes[1].x);assert.equal($('graph-arrange').closest('[data-keytip-menu]').id,'graph-align-menu');assert.equal($('graph-fit').closest('[data-keytip-menu]').id,'graph-arrange-menu');
   w.PySASKeys.show();type('w');assert.deepEqual(badges(),['I','O','R']);const zoom=arranged.viewport.zoom;type('i');assert.ok((await save()).viewport.zoom>zoom);assert.equal($('graph-view-menu').open,false);
   w.PySASKeys.show();type('h');assert.ok(badges().includes('U'));type('Escape');assert.equal($('graph-home-menu').open,false);assert.ok(badges().includes('H'));type('Escape');assert.equal(w.PySASKeys.active,false);
+  w.PySASKeys.show();assert.ok(badges().includes('F'));type('f');assert.equal($('graph-file-menu').open,true);assert.ok(badges().includes('O'));assert.ok(badges().includes('R'));type('Escape');assert.equal($('graph-file-menu').open,false);type('Escape');
   click('B');$('graph-home-menu').querySelector('summary').click();key($('graph-home-menu').querySelector('summary'),'ArrowDown');assert.equal(w.document.activeElement,$('graph-undo'));key(w.document.activeElement,'End');assert.equal(w.document.activeElement,$('graph-arrange-menu').querySelector('summary'));key(w.document.activeElement,'ArrowRight');assert.equal(w.document.activeElement,$('graph-align-menu').querySelector('summary'));
   $('graph-canvas').click();assert.deepEqual(selected(),[]);assert.equal($('graph-home-menu').open,false);
 });
@@ -290,13 +291,13 @@ test('Alt H G A opens Align, A arranges, and View owns zoom; Escape walks back t
 test('graph cards contain independent canvases with breadcrumbs, viewport state and whole-document undo',async t=>{
   const {w,$,start,add,inline,nodes,input,save,key,pointer}=harness(t);await start();add('Outer source');await inline();$('graph-close-drawer').click();
   $('graph-add-graph').click();input('graph-task-name','Extract workflow');const parent=nodes().at(-1).dataset.graphNode;assert.equal($('graph-group-panel').hidden,false);assert.equal($('graph-task-sources').hidden,true);
-  $('graph-enter-group').click();assert.equal(nodes().length,0);assert.equal($('graph-breadcrumbs').hidden,false);assert.match($('graph-level-path').textContent,/Extract workflow/);
+  $('graph-enter-group').click();assert.match($('graph-loading-text').textContent,/Opening Extract workflow/);await settle(()=>$('graph-loading').hidden);assert.equal(nodes().length,0);assert.equal($('graph-breadcrumbs').hidden,false);assert.match($('graph-level-path').textContent,/Extract workflow/);
   add('Inner source');await inline('%put inner;');$('graph-close-drawer').click();pointer('pointerdown',$('graph-canvas'),700,500);pointer('pointermove',$('graph-canvas'),730,540);pointer('pointerup',$('graph-canvas'),730,540);$('graph-canvas').click();
   const inner=(await save()).nodes.find(n=>n.id===parent).graph;assert.equal(inner.nodes.length,1);const viewport=inner.viewport;
-  $('graph-add-graph').click();input('graph-task-name','Inner graph');$('graph-enter-group').click();add('Deep source');await inline('%put deep;');$('graph-close-drawer').click();
-  assert.match($('graph-level-path').textContent,/Extract workflow.*Inner graph/);key($('graph-canvas'),'ArrowLeft',{altKey:true});assert.equal(nodes().length,2);assert.equal($('graph-title').textContent,'Extract workflow');
+  $('graph-add-graph').click();input('graph-task-name','Inner graph');$('graph-enter-group').click();await settle(()=>$('graph-loading').hidden);add('Deep source');await inline('%put deep;');$('graph-close-drawer').click();
+  assert.match($('graph-level-path').textContent,/Extract workflow.*Inner graph/);key($('graph-canvas'),'Backspace',{altKey:true});assert.equal(nodes().length,2);assert.equal($('graph-title').textContent,'Extract workflow');
   $('graph-level-path').querySelector('[data-graph-level="0"]').click();assert.equal(nodes().length,2);assert.equal($('graph-breadcrumbs').hidden,true);
-  nodes()[1].querySelector('[data-graph-focus]').dispatchEvent(new w.MouseEvent('dblclick',{bubbles:true}));assert.equal($('graph-title').textContent,'Extract workflow');assert.deepEqual((await save()).nodes[1].graph.viewport,viewport);
+  nodes()[1].querySelector('[data-graph-focus]').dispatchEvent(new w.MouseEvent('dblclick',{bubbles:true}));await settle(()=>$('graph-loading').hidden);assert.equal($('graph-title').textContent,'Extract workflow');assert.deepEqual((await save()).nodes[1].graph.viewport,viewport);
   $('graph-undo').click();assert.equal($('graph-title').textContent,'Extract workflow');const restored=await save();assert.equal(restored.nodes[0].name,'Outer source');assert.equal(restored.nodes[1].graph.nodes[1].graph.nodes[0].rows[0].code,'');
   $('graph-redo').click();assert.equal((await save()).nodes[1].graph.nodes[1].graph.nodes[0].rows[0].code,'%put deep;');
 });
@@ -315,14 +316,14 @@ async function nestedFixture(t){
 }
 
 test('source editors with repeated local IDs stay isolated across navigation and late background analysis',async t=>{
-  const {w,$,nodes,rows,input,save,setDefer}=await nestedFixture(t);nodes()[0].querySelector('[data-open-graph]').click();nodes()[0].querySelector('[data-edit-task]').click();
+  const {w,$,nodes,rows,input,save,setDefer}=await nestedFixture(t);nodes()[0].querySelector('[data-open-graph]').click();await settle(()=>$('graph-loading').hidden);nodes()[0].querySelector('[data-edit-task]').click();
   let finish,entered=false;setDefer('/api/stream-analyze',data=>{entered=true;return new Promise(resolve=>finish=()=>resolve({has_code:true,lines:1,sections:[],section_issues:[]}));});
-  input(rows()[0].querySelector('textarea'),'%put changed_left;');await settle(()=>entered);$('graph-parent').click();nodes()[1].querySelector('[data-open-graph]').click();nodes()[0].querySelector('[data-edit-task]').click();assert.equal(rows()[0].querySelector('textarea').value,'%put Right;');
+  input(rows()[0].querySelector('textarea'),'%put changed_left;');await settle(()=>entered);$('graph-parent').click();nodes()[1].querySelector('[data-open-graph]').click();await settle(()=>$('graph-loading').hidden);nodes()[0].querySelector('[data-edit-task]').click();assert.equal(rows()[0].querySelector('textarea').value,'%put Right;');
   finish();await settle(()=>!$('graph-save').disabled);assert.equal(rows()[0].querySelector('textarea').value,'%put Right;');const saved=await save();assert.equal(saved.nodes[0].graph.nodes[0].rows[0].code,'%put changed_left;');assert.equal(saved.nodes[1].graph.nodes[0].rows[0].code,'%put Right;');
 });
 
 test('running an inner graph sends its root document and graph path; ancestor scopes block overlaps',async t=>{
-  const {w,$,nodes,requests,snapshot}=await nestedFixture(t);nodes()[0].querySelector('[data-open-graph]').click();assert.equal($('graph-run').disabled,false);
+  const {w,$,nodes,requests,snapshot}=await nestedFixture(t);nodes()[0].querySelector('[data-open-graph]').click();await settle(()=>$('graph-loading').hidden);assert.equal($('graph-run').disabled,false);
   snapshot.commands=[{id:'running',action:'task-graph',graph_id:'example',graph_task_ids:['Right'],status:'RUNNING',started:1,tasks:{}}];w.PySASGraph.update(snapshot,'graph');assert.equal($('graph-run').disabled,false);
   snapshot.commands[0].graph_task_ids=['Left'];w.PySASGraph.update(snapshot,'graph');assert.equal($('graph-run').disabled,true);
   snapshot.commands=[];w.PySASGraph.update(snapshot,'graph');$('graph-run').click();await settle(()=>requests.some(r=>r.url==='/api/submit'));const sent=requests.find(r=>r.url==='/api/submit').data;assert.deepEqual(sent.graph_path,['Left']);assert.equal(sent.graph.nodes.length,2);assert.equal(sent.graph.id,'example');assert.equal(sent.task_ids,undefined);
@@ -333,12 +334,12 @@ test('graph card reuse loads an independent saved copy, and nested runs show the
   const replacement=graph([node('Replacement')]);replacement.nodes[0].rows=[];setImported(replacement);$('graph-child-saved').innerHTML='<option value="library">Library workflow</option>';$('graph-child-saved').value='library';$('graph-child-load').click();await settle(()=>requests.some(r=>r.url==='/api/task-graphs?id=library')&&!$('graph-save').disabled);
   let saved=await save();assert.equal(saved.nodes[0].name,'Left');assert.equal(saved.nodes[0].graph.nodes[0].id,'Replacement');assert.equal(saved.nodes[1].graph.nodes[0].id,'A');assert.notEqual(saved.nodes[0].graph.id,replacement.id);
   $('graph-undo').click();saved=await save();assert.equal(saved.nodes[0].graph.nodes[0].id,'A');
-  nodes()[0].querySelector('[data-open-graph]').click();snapshot.commands=[{id:'root-run',action:'task-graph',graph_id:'example',status:'RUNNING',started:1,tasks:{hashed:{key:'hashed',node_path:['Left','A'],kind:'task',status:'RUNNING',started:1}}}];w.PySASGraph.update(snapshot,'graph');assert.ok(nodes()[0].classList.contains('task-running'));
+  nodes()[0].querySelector('[data-open-graph]').click();await settle(()=>$('graph-loading').hidden);snapshot.commands=[{id:'root-run',action:'task-graph',graph_id:'example',status:'RUNNING',started:1,tasks:{hashed:{key:'hashed',node_path:['Left','A'],kind:'task',status:'RUNNING',started:1}}}];w.PySASGraph.update(snapshot,'graph');assert.ok(nodes()[0].classList.contains('task-running'));
   $('graph-parent').click();snapshot.commands[0].tasks.Left={key:'Left',node_path:['Left'],kind:'graph',status:'RUNNING',started:1};w.PySASGraph.update(snapshot,'graph');assert.ok(nodes()[0].classList.contains('task-running'));assert.equal(nodes()[1].classList.contains('task-running'),false);
 });
 
 test('saving an inner level as a library graph keeps the parent identity and inherited connection',async t=>{
-  const {$,nodes,requests,save}=await nestedFixture(t);nodes()[0].querySelector('[data-open-graph]').click();$('graph-save-level').click();await settle(()=>requests.some(r=>r.url==='/api/task-graphs'&&r.data)&&!$('graph-save-level').disabled);
+  const {$,nodes,requests,save}=await nestedFixture(t);nodes()[0].querySelector('[data-open-graph]').click();await settle(()=>$('graph-loading').hidden);$('graph-save-level').click();await settle(()=>requests.some(r=>r.url==='/api/task-graphs'&&r.data)&&!$('graph-save-level').disabled);
   const copy=requests.find(r=>r.url==='/api/task-graphs'&&r.data).data.graph;assert.equal(copy.name,'Left');assert.equal(copy.egp.name,'connection.egp');assert.notEqual(copy.id,'example');assert.equal(copy.inherit_connection,undefined);
   assert.equal((await save()).id,'example');assert.equal($('graph-title').textContent,'Left');assert.equal($('graph-save').textContent,'Save full graph');
 });
@@ -348,4 +349,70 @@ test('a graph copy completing after entering its canvas rebinds editing to the c
   let finish,entered=false;setDefer('/api/task-graphs?id=library',()=>{entered=true;return new Promise(resolve=>finish=resolve);});$('graph-child-load').click();await settle(()=>entered);$('graph-enter-group').click();assert.equal(nodes()[0].dataset.graphNode,'A');
   const replacement=graph([node('Replacement')]);finish({graph:replacement});await settle(()=>!$('graph-save').disabled&&nodes()[0]?.dataset.graphNode==='Replacement');assert.equal($('graph-title').textContent,'Left');
   add('After copy');await inline('%put attached_to_copy;');const saved=await save();assert.equal(saved.nodes[0].graph.nodes.length,2);assert.equal(saved.nodes[0].graph.nodes[1].rows[0].code,'%put attached_to_copy;');assert.equal(saved.nodes[1].graph.nodes[0].id,'A');
+});
+
+test('a plain pointer click selects the card and Open graph survives the click without pointer capture',async t=>{
+  const {w,$,nodes,pointer}=await nestedFixture(t);
+  const canvas=$('graph-canvas');
+  let captured=false;
+  canvas.setPointerCapture=()=>{captured=true;};
+  function pointerClick(button){
+    captured=false;
+    pointer('pointerdown',button,125,125);
+    const recipient=captured?canvas:button;
+    pointer('pointerup',recipient,125,125);
+    recipient.dispatchEvent(new w.MouseEvent('click',{bubbles:true}));
+    assert.equal(captured,false);
+  }
+  const main=nodes()[0].querySelector('[data-graph-focus]');
+  pointerClick(main);
+  assert.equal(main.getAttribute('aria-pressed'),'true');
+  pointerClick(nodes()[0].querySelector('[data-open-graph]'));
+  assert.equal($('graph-loading').hidden,false);
+  await settle(()=>$('graph-loading').hidden);
+  assert.equal($('graph-title').textContent,'Left');
+  assert.equal(nodes()[0].dataset.graphNode,'A');
+});
+
+test('keyboard focus, multi-selection, moving cards and panning are independent',async t=>{
+  const {w,$,card,click,selected,key,save}=await selectionFixture(t);
+  const baseline=await save();
+  click('A');
+  const press=(value,options)=>key(w.document.activeElement,value,options);
+  press('ArrowRight');
+  assert.equal(w.document.activeElement.closest('[data-graph-node]'),card('B'));
+  assert.deepEqual(selected(),['A']);
+  press(' ');
+  assert.deepEqual(selected(),['A','B']);
+  press('ArrowRight');
+  assert.deepEqual(selected(),['A','B']);
+  press('ArrowDown',{ctrlKey:true});
+  const moved=await save();
+  assert.deepEqual(moved.nodes.map(n=>n.y),baseline.nodes.map((n,i)=>n.y+(i<2?10:0)));
+  key(card('C').querySelector('[data-graph-focus]'),'ArrowLeft',{altKey:true});
+  const panned=await save();
+  assert.ok(panned.viewport.x>moved.viewport.x);
+  assert.deepEqual(panned.nodes,moved.nodes);
+  key(card('C').querySelector('[data-graph-focus]'),'Escape');
+  assert.deepEqual(selected(),[]);
+  assert.equal(w.document.activeElement,$('graph-canvas'));
+});
+
+test('opening a saved graph shows feedback above the canvas after the File menu closes',async t=>{
+  const {$,start,setDefer}=harness(t);await start();
+  const target=graph([node('A')]);target.name='Saved workflow';
+  $('graph-saved').innerHTML='<option value="saved">Saved workflow</option>';
+  $('graph-file-menu').open=true;
+  let finish;
+  setDefer('/api/task-graphs?id=saved',()=>new Promise(resolve=>{finish=resolve;}));
+  $('graph-load').click();
+  await settle(()=>finish);
+  $('graph-canvas').click();
+  assert.equal($('graph-file-menu').open,false);
+  assert.equal($('graph-loading').hidden,false);
+  assert.equal($('graph-nodes').getAttribute('aria-busy'),'true');
+  finish({graph:target,revision:'saved'});
+  await settle(()=>$('graph-loading').hidden);
+  assert.equal($('graph-title').textContent,'Saved workflow');
+  assert.equal($('graph-nodes').getAttribute('aria-busy'),'false');
 });

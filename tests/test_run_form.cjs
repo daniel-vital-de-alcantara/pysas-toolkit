@@ -165,3 +165,54 @@ test('an older inspector retains replay actions outside the recent command list'
   setResponse('/api/command-details?id=old',{command_id:'old',command:{id:'old',name:'Daily',action:'schedule',status:'FAILED',started:1,elapsed:10},name:'Daily',status:'FAILED',whole_run:true,folder_path:'tasks/schedules/old',files:[],tasks:[]});
   await w.testRun.showCommand('old');assert.ok($('inspector-execution-controls').querySelector('[data-run-again]'));assert.ok($('inspector-execution-controls').querySelector('[data-continue-schedule]'));
 });
+
+
+test('the graph shows the submitted branch preparing and permits retry after that branch fails',async t=>{
+  const {w,$,calls,snapshot,setResponse}=await harness(t);
+  setResponse('/api/state',()=>structuredClone(snapshot));
+  const {empty,task}=require('../ui/graph.js');
+  const value=empty();value.id='parallel_graph';value.name='Parallel branches';
+  value.egp={path:'connection.egp',name:'connection.egp',sha256:'a'.repeat(64)};
+  value.nodes=['Extract','Downstream','Other'].map((id,i)=>{
+    const node=task(id,374*i,0);node.id=id;
+    node.rows[0]={...node.rows[0],source_kind:'inline',code:'%put '+id+';',analysis:{lines:1,has_code:true,sections:[]}};
+    return node;
+  });
+  value.edges=[{from:'Extract',to:'Downstream'}];
+  setResponse('/api/task-graphs',{graphs:[{id:value.id,name:value.name,nodes:3}]});
+  setResponse('/api/task-graphs?id='+value.id,{graph:value,revision:'rev'});
+  setResponse('/api/stream-job',{status:'READY',result:{egp:value.egp}});
+  for(const filename of ['stream.js','source-cards.js','graph-layout.js','graph.js'])w.eval(fs.readFileSync(path.join(root,'ui',filename),'utf8'));
+  w.testRun.navigate('graph');
+  await settle(()=>$('graph-saved').options.length===2);
+  $('graph-saved').value=value.id;
+  $('graph-load').click();
+  await settle(()=>$('graph-title').textContent===value.name&&!$('graph-run').disabled);
+  const card=id=>$('graph-nodes').querySelector(`[data-graph-node="${id}"]`);
+  const status=id=>card(id).querySelector('.taskgraph-node-status').textContent;
+  const old={id:'first',action:'task-graph',graph_id:value.id,name:value.name,status:'RUNNING',started:99,tasks:{}};
+  for(const [id,state] of [['Extract','SAS_ERROR'],['Downstream','BLOCKED_DEPENDENCY'],['Other','RUNNING']])old.tasks[id]={key:id,kind:'task',node_path:[id],status:state,started:99};
+  snapshot.commands=[old];await w.testRun.refresh();
+  assert.equal($('graph-run').disabled,true);
+  const context=id=>card(id).dispatchEvent(new w.MouseEvent('contextmenu',{bubbles:true,cancelable:true}));
+  context('Other');assert.equal($('graph-run-selected').disabled,true);
+  context('Extract');assert.equal($('graph-run-selected').disabled,false);
+  let accept;
+  setResponse('/api/submit',()=>new Promise(resolve=>{accept=resolve;}));
+  $('graph-run-selected').click();
+  assert.match(status('Extract'),/Preparing run/);
+  assert.match(status('Other'),/Running/);
+  assert.match(status('Downstream'),/Blocked/);
+  assert.equal(w.location.hash,'#graph');assert.equal($('page-graph').hidden,false);
+  assert.deepEqual(calls.find(c=>c.url==='/api/submit').data.task_ids,['Extract']);
+  const accepted={id:'retry',action:'task-graph',graph_id:value.id,graph_task_ids:['Extract'],graph_preparing_paths:[['Extract']],status:'RUNNING',name:'Retry',started:100,preparing:true,tasks:{_preparing:{key:'_preparing',kind:'preparation',status:'RUNNING'}}};
+  accept({id:accepted.id,command:accepted});
+  // The next state poll can still contain the previous snapshot.
+  await settle(()=>calls.filter(c=>c.url==='/api/state').length>=3);
+  await turn();
+  assert.match(status('Extract'),/Preparing run/);
+  snapshot.commands=[old,{...accepted,preparing:false,tasks:{Extract:{key:'Extract',node_path:['Extract'],kind:'task',status:'RUNNING',started:100}}}];
+  await w.testRun.refresh();
+  assert.match(status('Extract'),/Running/);assert.doesNotMatch(status('Extract'),/Preparing/);
+  context('Extract');assert.equal($('graph-run-selected').disabled,true);
+});

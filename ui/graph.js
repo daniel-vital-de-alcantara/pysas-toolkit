@@ -56,8 +56,8 @@
   if(typeof document==='undefined'||!document.getElementById('graph-canvas'))return;
   const $=id=>document.getElementById(id),host=()=>globalThis.PySASGraphHost,cards=()=>globalThis.PySASSourceCards;
   const history=new History(),editors=new Map();let documentRoot=empty(),trail=[],model=documentRoot,snapshot=null,selected=null,selectedEdge=null,linkFrom=null,drawer=null,dirty=false,revision=null,editRevision=0,generation=0,savedLoaded=false,activePage=false,savedGraphs=[];
-  let selection=new Set(),submitting=false,lastRun=null;
-  let gesture=null,ignoreClick=false,loading=false,lastGroup='',lastEdit=0,pendingImport=null,connectionToken=0,connectionState='idle',connectionError='',setupCollapsed=false,setupDrag=null,refreshShared=false;
+  let selection=new Set(),focusedNode=null,lastRun=null;
+  let gesture=null,ignoreClick=false,loading=false,graphLoad=null,lastGroup='',lastEdit=0,pendingImport=null,connectionToken=0,connectionState='idle',connectionError='',setupCollapsed=false,setupDrag=null,refreshShared=false;
   const getTask=key=>[...model.setup,...model.nodes].find(n=>n.id===(key||selected));
   const isSetup=key=>model.setup.some(n=>n.id===key);
   function message(text,bad=false,target='graph-status'){const e=$(target);e.textContent=text;e.hidden=!text;e.classList.toggle('is-error',bad);}
@@ -66,16 +66,79 @@
   function change(fn,key=''){before(key);fn();changed();renderCanvas();renderSetup();renderDependencies();}
   const editorKey=(id,path=trail)=>JSON.stringify([...path,id]);
   function taskIssues(n,path=trail){if(!n.name.trim())return ['Give this task a name.'];if(isGraph(n)){if(!n.graph.nodes.length)return ['Add tasks to the inner graph.'];return [...n.graph.setup,...n.graph.nodes].flatMap(child=>taskIssues(child,[...path,n.id]).map(error=>child.name+': '+error));}if(!n.rows.length)return ['Add a source card.'];if(n.export_tables&&n.consolidate_tables&&snapshot?.openpyxl===false)return ['Install openpyxl to combine exported tables.'];const editor=editors.get(editorKey(n.id,path));return editor?editor.issues():n.rows.flatMap((r,i)=>cards().rowIssues(r).map(error=>`Source ${i+1}: ${error}`));}
-  function pending(){return loading||[...editors.values()].some(editor=>editor.busy());}
+  function pending(){return loading||!!graphLoad||[...editors.values()].some(editor=>editor.busy());}
+  function setGraphLoad(text){
+    $('graph-loading-text').textContent=text;
+    $('graph-loading').hidden=!text;
+    $('graph-nodes').setAttribute('aria-busy',String(!!text));
+  }
+  function beginGraphLoad(text){
+    const job={};
+    graphLoad=job;
+    setGraphLoad(text);
+    updateStatus();
+    return job;
+  }
+  function endGraphLoad(job){
+    if(job!==graphLoad)return;
+    graphLoad=null;
+    setGraphLoad('');
+    updateStatus();
+  }
   const activeRun=command=>['RUNNING','STOPPING'].includes(command.status);
+  const activeTask=task=>['PENDING','RUNNING','CANCELLING'].includes(task.status);
   function runs(){return (snapshot?.commands||[]).filter(c=>c.action==='task-graph'&&c.graph_id===documentRoot.id).sort((a,b)=>b.started-a.started);}
   const scopeIds=target=>target==null?null:Array.isArray(target)?target:[target];
-  const recordScope=c=>c.graph_task_ids?.length?c.graph_task_ids:c.graph_task_id?[c.graph_task_id]:null;
-  function overlapsRun(command,ids){
-    const own=ids===null?[trail]:ids.map(id=>[...trail,id]),path=command.graph_run_path||[],other=recordScope(command),scopes=other===null?[path]:other.map(id=>[...path,id]);
-    const prefix=(a,b)=>a.length<=b.length&&a.every((value,i)=>value===b[i]);return own.some(a=>scopes.some(b=>prefix(a,b)||prefix(b,a)));
+  const isPrefix=(prefix,path)=>prefix.length<=path.length&&prefix.every((value,i)=>value===path[i]);
+  const pathsOverlap=(a,b)=>isPrefix(a,b)||isPrefix(b,a);
+  const cardTasks=command=>Object.entries(command.tasks||{}).filter(([, task])=>task.kind!=='preparation');
+  const taskPath=(key,task)=>task.node_path||[key];
+  function runScope(command){
+    if(command.graph_preparing_paths)return command.graph_preparing_paths;
+    const path=command.graph_run_path||[];
+    const ids=command.graph_task_ids|| (command.graph_task_id?[command.graph_task_id]:null);
+    return ids?ids.map(id=>[...path,id]):[path];
   }
-  function runIssues(target=null){
+  function activeTaskPaths(command){
+    const leaves=cardTasks(command).filter(([, task])=>task.kind!=='graph');
+    return leaves.length?leaves.filter(([, task])=>activeTask(task)).map(([key,task])=>taskPath(key,task)):runScope(command);
+  }
+  function selectedTaskPaths(nodes,path){
+    return nodes.flatMap(node=>{
+      const branch=[...path,node.id];
+      return isGraph(node)&&node.graph.nodes.length?selectedTaskPaths(node.graph.nodes,branch):[branch];
+    });
+  }
+  function visibleRunTasks(activity){
+    const visible=new Map();
+    for(const command of activity){
+      const tasks=cardTasks(command);
+      for(const [key,task] of tasks){
+        const path=taskPath(key,task);
+        if(path.length===trail.length+1&&isPrefix(trail,path))add(path.at(-1),task,command);
+      }
+      if(!tasks.length&&(command.preparing||command.graph_preparing_paths)){
+        const scopes=runScope(command);
+        for(const node of model.nodes){
+          if(scopes.some(path=>pathsOverlap(path,[...trail,node.id]))){
+            add(node.id,{status:command.status==='STOPPING'?'CANCELLING':command.status,
+              started:command.started,elapsed:command.elapsed,message:command.message,preparing:command.preparing},command);
+          }
+        }
+      }
+    }
+    function add(id,task,command){
+      const live=activeRun(command)&&activeTask(task);
+      const previous=visible.get(id);
+      if(!previous||(live&&!previous.live))visible.set(id,{task,live});
+    }
+    return visible;
+  }
+  function activeReservations(activity){return activity.filter(activeRun).flatMap(activeTaskPaths);}
+  function stoppableRun(activity){
+    return activity.find(command=>activeRun(command)&&!command.client_only&&activeTaskPaths(command).some(path=>pathsOverlap(path,trail)));
+  }
+  function runIssues(target=null,reservations=activeReservations(runs())){
     const issues=[];if(!snapshot?.windows)issues.push('SAS execution requires Windows with Enterprise Guide.');
     const ids=scopeIds(target),selectedTasks=ids?model.nodes.filter(n=>ids.includes(n.id)):model.nodes;
     if(!selectedTasks.length)issues.push(ids?'Select tasks to run.':'Add a task to run.');
@@ -84,14 +147,30 @@
     function connections(nodes,path){const context=effectiveAt(documentRoot,path);for(const n of nodes){if(isGraph(n))connections(n.graph.nodes,[...path,n.id]);else if(!context.egp)issues.push(n.name+': choose a ready connection EGP in Graph settings.');}}
     connections(selectedTasks,trail);
     if(connectionState==='loading')issues.push('Wait for the connection EGP to finish loading.');
-    if(runs().some(c=>activeRun(c)&&overlapsRun(c,ids)))issues.push('This graph or one of the selected tasks is already running.');
+    const paths=selectedTaskPaths(selectedTasks,trail);
+    if(reservations.some(active=>paths.some(path=>pathsOverlap(active,path))))issues.push('One of these tasks is already running, preparing, or queued in another run.');
     return issues;
   }
   async function runGraph(target=null){
-    if(submitting||pending())return;try{validate(documentRoot);const issues=runIssues(target);if(issues.length)throw Error(issues[0]);submitting=true;closeMenus();updateStatus();
-      const subset=Array.isArray(target),base=[documentRoot.name,...trail.map((id,i)=>levelAt(documentRoot,trail.slice(0,i)).nodes.find(n=>n.id===id).name)].join(' / '),name=target==null?base:subset?`${base} · ${target.length} selected task${target.length===1?'':'s'}`:base+' · '+getTask(target).name;
-      const result=await host().startRun({action:'task-graph',graph:clean(documentRoot),...(trail.length?{graph_path:[...trail]}:{}),...(target==null?{}:subset?{task_ids:target}:{task_id:target})},{name,action:'task-graph'});lastRun=result.id;
-    }catch(e){message(e.message,true);}finally{submitting=false;updateStatus();}
+    if(pending())return;
+    try{
+      validate(documentRoot);
+      const [issue]=runIssues(target);
+      if(issue)throw Error(issue);
+      closeMenus();
+      message('');
+      const ids=scopeIds(target),isSelection=Array.isArray(target),path=[...trail];
+      const name=[documentRoot.name,...path.map((id,i)=>taskAt(id,path.slice(0,i)).name)].join(' / ');
+      const runName=ids===null?name:isSelection?`${name} · ${ids.length} selected ${ids.length===1?'card':'cards'}`:name+' · '+getTask(target).name;
+      const tasks=ids===null?model.nodes:model.nodes.filter(node=>ids.includes(node.id));
+      const graphRun={graph_id:documentRoot.id,graph_run_path:path,graph_task_ids:ids,
+        graph_task_id:typeof target==='string'?target:null,graph_preparing_paths:selectedTaskPaths(tasks,path)};
+      const request={action:'task-graph',graph:clean(documentRoot)};
+      if(path.length)request.graph_path=path;
+      if(isSelection)request.task_ids=ids;
+      else if(target!==null)request.task_id=target;
+      await host().startRun(request,{name:runName,overview:false,graphRun});
+    }catch(e){message(e.message,true);}
   }
   async function refreshSources(){
     if(pending())return;const current=generation,sent=editRevision;loading=true;updateStatus();message('Reading sources and sections…',false,'graph-file-status');
@@ -100,33 +179,62 @@
     }catch(e){if(current===generation)message(e.message,true,'graph-file-status');}finally{if(current===generation){loading=false;updateStatus();}}
   }
   function updateStatus(){
+    const activity=runs().filter(command=>runScope(command).some(path=>pathsOverlap(path,trail)));
+    const reservations=activeReservations(activity),submittedTasks=visibleRunTasks(activity),busy=pending();
     renderNavigation();
     $('graph-title').textContent=model.name||'Untitled graph';$('graph-save-state').textContent=dirty?'● Unsaved changes':revision?'Saved graph':'New graph';
     $('graph-counts').textContent=`${model.nodes.length} task${model.nodes.length===1?'':'s'} · ${model.edges.length} link${model.edges.length===1?'':'s'}`;
-    $('graph-save').disabled=pending();$('graph-export').disabled=pending();$('graph-undo').disabled=!history.before.length;$('graph-redo').disabled=!history.after.length;$('graph-connect').disabled=!model.nodes.some(n=>n.id===selected);$('graph-connect').classList.toggle('is-active',!!linkFrom);
-    const errors=runIssues(),taskErrors=runIssues(selected);$('graph-run').hidden=drawer==='task';$('graph-run').disabled=submitting||pending()||!!errors.length;$('graph-run').title=errors[0]||'Run tasks after all their prerequisites succeed';
-    $('graph-run-task').disabled=submitting||pending()||isSetup(selected)||!selected||!!taskErrors.length;$('graph-run-task').title=taskErrors[0]||'Run only this task, including shared setup';
-    const selectionErrors=runIssues([...selection]);$('graph-run-selected').disabled=submitting||pending()||!!selectionErrors.length;$('graph-run-selected').title=selectionErrors[0]||'Run exactly the selected tasks, respecting dependencies inside the selection';
+    $('graph-save').disabled=busy;$('graph-export').disabled=busy;$('graph-undo').disabled=!history.before.length;$('graph-redo').disabled=!history.after.length;$('graph-connect').disabled=!model.nodes.some(n=>n.id===selected);$('graph-connect').classList.toggle('is-active',!!linkFrom);
+    for(const id of ['graph-load','graph-restore','graph-child-load','graph-child-restore'])$(id).disabled=!!graphLoad;
+    const errors=runIssues(null,reservations),taskErrors=selected?runIssues(selected,reservations):[];
+    $('graph-run').hidden=drawer==='task';$('graph-run').disabled=busy||!!errors.length;$('graph-run').title=errors[0]||'Run tasks after all their prerequisites succeed';
+    $('graph-run-task').disabled=busy||isSetup(selected)||!selected||!!taskErrors.length;$('graph-run-task').title=taskErrors[0]||'Run only this card, including shared setup';
+    const selectionErrors=runIssues([...selection],reservations);$('graph-run-selected').disabled=busy||!!selectionErrors.length;$('graph-run-selected').title=selectionErrors[0]||'Run exactly the selected tasks, respecting dependencies inside the selection';
     $('graph-context-count').textContent=selection.size+' selected task'+(selection.size===1?'':'s');
     const outside=new Set(model.edges.filter(e=>selection.has(e.to)&&!selection.has(e.from)).map(e=>e.from));
     const note=$('graph-context-menu').querySelector('.taskgraph-context-note');note.textContent=outside.size?`${outside.size} unselected prerequisite${outside.size===1?' is':'s are'} assumed available. Add dependencies to include them.`:'Shared setup included. Only selected tasks run.';
     for(const button of $('graph-context-menu').querySelectorAll('[data-graph-related],[data-graph-context="delete"]'))button.disabled=!selection.size;
     $('graph-context-menu').querySelector('[data-graph-context="edit"]').disabled=selection.size!==1;
     $('graph-context-menu').querySelector('[data-graph-context="open"]').hidden=selection.size!==1||!isGraph(getTask([...selection][0]));
-    $('graph-selection-count').textContent=selection.size?selection.size+' selected task'+(selection.size===1?'':'s'):'Select tasks with Shift + click';
+    $('graph-selection-count').textContent=selection.size?selection.size+' selected task'+(selection.size===1?'':'s'):'Use Space or Shift + click to select cards';
     for(const button of document.querySelectorAll('[data-graph-align]'))button.disabled=selection.size<(button.dataset.graphAlign==='horizontal'||button.dataset.graphAlign==='vertical'?3:2);
-    const activity=runs().filter(c=>overlapsRun(c,null)),current=activity.find(activeRun);$('graph-stop').hidden=!current;$('graph-stop').disabled=current?.status==='STOPPING';$('graph-stop').textContent=current?.status==='STOPPING'?'Stopping…':current?.graph_task_id?'Stop task':current?.graph_task_ids?.length?'Stop selection':'Stop graph';
-    $('graph-inspect-run').hidden=!activity.length;lastRun=activity[0]?.id||lastRun;
-    $('graph-canvas-hint').textContent=linkFrom?`Choose the task that must wait for ${getTask(linkFrom)?.name}. Escape cancels.`:'Right-click for selection actions · Shift + click adds tasks · A → B means B waits for A';
-    for(const n of model.nodes){const e=$('graph-nodes').querySelector(`[data-graph-node="${n.id}"]`);if(!e)continue;const errors=taskIssues(n),busy=editors.get(editorKey(n.id))?.busy(),nodePath=JSON.stringify([...trail,n.id]),submitted=activity.flatMap(c=>Object.values(c.tasks||{})).find(t=>t.node_path?JSON.stringify(t.node_path)===nodePath:!trail.length&&t.key===n.id)||(!trail.length?activity.find(c=>c.tasks?.[n.id])?.tasks[n.id]:null);e.classList.toggle('needs-definition',!!errors.length);e.classList.toggle('task-running',submitted?.status==='RUNNING');e.classList.toggle('task-failed',!!submitted&&/FAIL|ERROR|BLOCK|CANCEL/.test(submitted.status));const state=e.querySelector('.taskgraph-node-status');
-      if(submitted){state.innerHTML=host().badge(submitted.status)+' '+host().timer(submitted);state.title='Last submitted version. Draft edits apply to the next run.';}else{state.textContent=busy?'◌ Reading source…':errors.length?'○ Needs definition':'✓ Defined';state.title=errors[0]||'';}state.classList.toggle('ready',!submitted&&!errors.length&&!busy);}
+    const current=stoppableRun(activity);
+    $('graph-stop').hidden=!current;$('graph-stop').disabled=current?.status==='STOPPING';
+    $('graph-stop').textContent=current?.status==='STOPPING'?'Stopping…':current?.graph_task_id?'Stop card':current?.graph_task_ids?.length?'Stop selection':'Stop graph';
+    $('graph-stop').title=current?`Stop ${current.name||'this run'}`:'';
+    lastRun=activity.find(command=>!command.client_only)?.id||null;
+    $('graph-inspect-run').hidden=!lastRun;
+    $('graph-canvas-hint').textContent=linkFrom?`Choose the task that must wait for ${getTask(linkFrom)?.name}. Escape cancels.`:
+      'Arrows focus · Space selects · Ctrl + arrows move · Alt + arrows pan · Esc clears · Shift + F10 opens actions';
+    const nodesById=new Map(model.nodes.map(node=>[node.id,node]));
+    for(const element of $('graph-nodes').children){
+      const n=nodesById.get(element.dataset.graphNode);
+      if(!n)continue;
+      const errors=taskIssues(n),reading=editors.get(editorKey(n.id))?.busy();
+      const submitted=submittedTasks.get(n.id)?.task,state=element.querySelector('.taskgraph-node-status');
+      element.classList.toggle('needs-definition',!!errors.length);
+      element.classList.toggle('task-running',submitted?.status==='RUNNING');
+      element.classList.toggle('task-preparing',!!submitted?.preparing&&submitted.status==='RUNNING');
+      element.classList.toggle('task-failed',!!submitted&&/FAIL|ERROR|LOST|TIMED_OUT|BLOCK/.test(submitted.status));
+      if(submitted){
+        const label=submitted.preparing&&submitted.status==='RUNNING'?'Preparing run':null;
+        const html=host().badge(submitted.status,label)+' '+host().timer(submitted);
+        if(state.dataset.markup!==html){state.innerHTML=html;state.dataset.markup=html;}
+        state.title=submitted.progress||submitted.message||'Status of the submitted card';
+      }else{
+        state.textContent=reading?'◌ Reading source…':errors.length?'○ Needs definition':'✓ Defined';
+        delete state.dataset.markup;
+        state.title=errors[0]||'';
+      }
+      state.classList.toggle('ready',!submitted&&!errors.length&&!reading);
+    }
     for(const n of model.setup){const element=$('graph-setup-list').querySelector(`[data-graph-setup="${n.id}"]`);if(element)element.querySelector('.taskgraph-setup-state').textContent=editors.get(editorKey(n.id))?.busy()?'◌':taskIssues(n).length?'○':'✓';}
     const context=effectiveAt(documentRoot,trail),inherited=trail.length&&model.inherit_connection!==false;
     $('graph-connection-summary').textContent=connectionState==='loading'?'Reading project…':context.egp?(inherited?'Parent · ':model.connection_mode==='auto'?'Automatic · ':'')+context.egp.name:'Choose later';
     $('graph-inheritance-options').hidden=!trail.length;$('graph-inherit-connection').checked=model.inherit_connection!==false;$('graph-inherit-work').checked=model.inherit_shared_work!==false;
     for(const id of ['graph-auto-connection','graph-browse-connection','graph-server-program'])$(id).disabled=!!inherited;
     $('graph-shared-work').disabled=!!trail.length&&model.inherit_shared_work!==false;
-    $('graph-save-level').hidden=!trail.length;$('graph-save-level').disabled=pending();$('graph-save').textContent=trail.length?'Save full graph':'Save graph';
+    $('graph-save-level').hidden=!trail.length;$('graph-save-level').disabled=busy;$('graph-save').textContent=trail.length?'Save full graph':'Save graph';
     $('graph-add-graph').disabled=trail.length>=8;
     if(drawer==='task'&&getTask()){$('graph-task-consolidate').disabled=!getTask().export_tables;}
   }
@@ -134,8 +242,9 @@
   function renderEdges(){const nodes=new Map(model.nodes.map(n=>[n.id,n]));$('graph-edges').innerHTML='<defs><marker id="taskgraph-arrow" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto"><path d="M0,0 L8,4.5 L0,9" fill="currentColor"/></marker></defs>'+model.edges.map((e,i)=>`<path class="taskgraph-edge ${selectedEdge?.from===e.from&&selectedEdge?.to===e.to?'selected':''}" d="${edgePath(nodes.get(e.from),nodes.get(e.to),model.nodes,i)}" data-graph-edge="${i}" marker-end="url(#taskgraph-arrow)" tabindex="0" role="button" aria-label="${E(nodes.get(e.from).name+' is required by '+nodes.get(e.to).name)}"><title>${E(nodes.get(e.from).name+' → '+nodes.get(e.to).name)}</title></path>`).join('')+(gesture?.kind==='link'?`<path class="taskgraph-edge taskgraph-edge-preview" d="${edgePath(getTask(gesture.from),{x:gesture.worldX,y:gesture.worldY-HEIGHT/2})}"/>`:'');}
   function renderCanvas(){
     const focus=document.activeElement?.closest('[data-graph-node]')?.dataset.graphNode;
+    if(!model.nodes.some(n=>n.id===focusedNode))focusedNode=null;
     $('graph-nodes').innerHTML=model.nodes.map(n=>{const group=isGraph(n),errors=taskIssues(n),description=group?`${n.graph.nodes.length} cards · ${n.graph.edges.length} links · Double-click to open`:n.rows.map(cards().summary).join(' → '),parents=model.edges.filter(e=>e.to===n.id).length;
-      return `<article class="taskgraph-node ${group?'taskgraph-group':''} ${selection.has(n.id)?'selected':''} ${linkFrom===n.id?'link-source':''}" data-graph-node="${E(n.id)}"><button type="button" class="taskgraph-port input-port" data-port="in" aria-label="Make ${E(n.name)} depend on another task" title="Prerequisite input"></button><button type="button" class="taskgraph-node-main" data-graph-focus tabindex="${selected===n.id||!selected&&model.nodes[0]===n?'0':'-1'}" aria-pressed="${selection.has(n.id)}"><small>${group?'◇ GRAPH · '+n.graph.nodes.length+' CARD'+(n.graph.nodes.length===1?'':'S'):'TASK · '+n.rows.length+' SOURCE'+(n.rows.length===1?'':'S')}</small><strong>${E(n.name||'Untitled task')}</strong><span class="taskgraph-source-summary">${E(description||'Add code to this task')}</span><span class="taskgraph-node-status ${errors.length?'':'ready'}">${errors.length?'○ Needs definition':'✓ Defined'}</span></button><div class="taskgraph-node-footer"><span>${parents?parents+' prerequisite'+(parents===1?'':'s'):'Starts when ready'}</span><div><button type="button" data-edit-task="${E(n.id)}">${group?'Edit':'Edit task ↗'}</button>${group?`<button type="button" data-open-graph="${E(n.id)}">Open graph ↗</button>`:''}</div></div><button type="button" class="taskgraph-port output-port" data-port="out" aria-label="Link from ${E(n.name)} to a dependent task" title="Drag to a dependent task, or click to link"></button></article>`;}).join('');
+      return `<article class="taskgraph-node ${group?'taskgraph-group':''} ${selection.has(n.id)?'selected':''} ${linkFrom===n.id?'link-source':''}" data-graph-node="${E(n.id)}"><button type="button" class="taskgraph-port input-port" data-port="in" aria-label="Make ${E(n.name)} depend on another task" title="Prerequisite input"></button><button type="button" class="taskgraph-node-main" data-graph-focus tabindex="${(focusedNode||model.nodes[0]?.id)===n.id?'0':'-1'}" aria-pressed="${selection.has(n.id)}"><small>${group?'◇ GRAPH · '+n.graph.nodes.length+' CARD'+(n.graph.nodes.length===1?'':'S'):'TASK · '+n.rows.length+' SOURCE'+(n.rows.length===1?'':'S')}</small><strong>${E(n.name||'Untitled task')}</strong><span class="taskgraph-source-summary">${E(description||'Add code to this task')}</span><span class="taskgraph-node-status ${errors.length?'':'ready'}">${errors.length?'○ Needs definition':'✓ Defined'}</span></button><div class="taskgraph-node-footer"><span>${parents?parents+' prerequisite'+(parents===1?'':'s'):'Starts when ready'}</span><div><button type="button" data-edit-task="${E(n.id)}">${group?'Edit':'Edit task ↗'}</button>${group?`<button type="button" data-open-graph="${E(n.id)}">Open graph ↗</button>`:''}</div></div><button type="button" class="taskgraph-port output-port" data-port="out" aria-label="Link from ${E(n.name)} to a dependent task" title="Drag to a dependent task, or click to link"></button></article>`;}).join('');
     for(const n of model.nodes){const element=$('graph-nodes').querySelector(`[data-graph-node="${n.id}"]`);element.style.left=n.x+'px';element.style.top=n.y+'px';}
     $('graph-empty').hidden=!!model.nodes.length;renderEdges();camera();updateStatus();if(focus)$('graph-nodes').querySelector(`[data-graph-node="${focus}"] [data-graph-focus]`)?.focus({preventScroll:true});
   }
@@ -153,22 +262,53 @@
     if($('graph-level-path').innerHTML!==html){$('graph-level-path').innerHTML=html;globalThis.PySASKeys?.refreshLists();}
   }
   function navigate(path,highlight=null){
-    try{const next=levelAt(documentRoot,path);closeMenus();trail=[...path];model=next;selected=highlight;selection=new Set(highlight?[highlight]:[]);selectedEdge=null;linkFrom=null;gesture=null;ignoreClick=false;drawer=null;$('graph-drawer').hidden=true;$('page-graph').classList.remove('drawer-open');
-      if(connectionState!=='loading')connectionState=effectiveAt(documentRoot,trail).egp?'ready':'idle';renderCanvas();renderSetup();$('graph-canvas').focus({preventScroll:true});if(!trail.length&&!model.egp&&connectionState!=='loading'&&activePage)loadConnection();
+    try{
+      const next=levelAt(documentRoot,path);
+      closeMenus();
+      discardGesture();
+      trail=[...path];
+      model=next;
+      focusedNode=highlight;
+      selected=highlight;
+      selection=new Set(highlight?[highlight]:[]);
+      selectedEdge=null;
+      linkFrom=null;
+      ignoreClick=false;
+      hideDrawer();
+      if(connectionState!=='loading')connectionState=effectiveAt(documentRoot,trail).egp?'ready':'idle';
+      renderCanvas();
+      renderSetup();
+      if(highlight)focusNode(highlight);
+      else $('graph-canvas').focus({preventScroll:true});
+      if(!trail.length&&!model.egp&&connectionState!=='loading'&&activePage)loadConnection();
     }catch(e){message(e.message,true);}
   }
-  function enterGraph(id){const n=getTask(id);if(isGraph(n))navigate([...trail,id]);}
+  function enterGraph(id){
+    const node=getTask(id);
+    if(!isGraph(node))return;
+    const origin=model,path=[...trail,id];
+    if(graphLoad){navigate(path);return;}
+    closeMenus();
+    const job=beginGraphLoad(`Opening ${node.name}…`);
+    // Give the browser a frame to paint the indicator before a large redraw.
+    requestAnimationFrame(()=>requestAnimationFrame(()=>{
+      try{
+        if(graphLoad===job&&model===origin&&getTask(id)===node)navigate(path);
+      }finally{endGraphLoad(job);}
+    }));
+  }
   async function replaceInner(load){
-    const path=[...trail],id=selected,target=getTask(),current=generation,sent=editRevision;if(!isGraph(target)||loading)return;
+    const path=[...trail],id=selected,target=getTask(),current=generation,sent=editRevision;if(!isGraph(target)||loading||graphLoad)return;
     const report=(text,bad=false)=>{let visible=false;try{visible=model===levelAt(documentRoot,path)&&selected===id&&drawer==='task';}catch(_){}message(text,bad,visible?'graph-child-status':'graph-status');};
-    loading=true;updateStatus();report('Reading graph copy…');
+    const job=beginGraphLoad(`Loading a copy into ${target.name}…`);
+    report('Reading graph copy…');
     try{const result=await load();if(current!==generation)return;if(sent!==editRevision||gesture?.moved||taskAt(id,path)!==target)throw Error('The graph changed while loading. Your edits were kept; choose the copy again.');
       const child=clone(result.graph);for(const {graph} of levels(child))graph.id=identifier('g_');child.inherit_connection=true;child.inherit_shared_work=true;
       const name=/^Graph \d+$/.test(target.name)?child.name:target.name;child.name=name;
       const candidate=clone(documentRoot),node=[...levelAt(candidate,path).nodes].find(n=>n.id===id);node.graph=child;node.name=name;validate(candidate);
       before();for(const [key,editor] of editors){const keys=JSON.parse(key);if(keys.length>path.length+1&&[...path,id].every((value,i)=>keys[i]===value)){editor.destroy();editors.delete(key);}}
       target.graph=child;target.name=name;if(trail.length>path.length&&[...path,id].every((value,i)=>trail[i]===value)){let next=[...trail];try{levelAt(documentRoot,next);}catch(_){next=[...path,id];}navigate(next);}changed();renderCanvas();if(model===levelAt(documentRoot,path)&&drawer==='task'&&selected===id)fillTask(target);report('Independent graph copy ready. Open it to edit the inner canvas.');
-    }catch(e){if(current===generation)report(e.message,true);}finally{if(current===generation){loading=false;updateStatus();}}
+    }catch(e){if(current===generation)report(e.message,true);}finally{endGraphLoad(job);}
   }
   async function saveLevel(){
     if(!trail.length||pending())return;const current=generation,copy=clean(model),context=effectiveAt(documentRoot,trail);
@@ -191,19 +331,98 @@
     if(group){const current=$('graph-child-saved').value;$('graph-child-saved').innerHTML='<option value="">Choose a saved graph…</option>'+savedGraphs.map(g=>`<option value="${E(g.id)}">${E(g.name)}</option>`).join('');$('graph-child-saved').value=current;}
     else for(const [id,key] of [['graph-task-html','export_html'],['graph-task-tables','export_tables'],['graph-task-consolidate','consolidate_tables']])$(id).checked=n[key];renderDependencies();
   }
-  function closeDrawer(){drawer=null;$('graph-drawer').hidden=true;$('page-graph').classList.remove('drawer-open');focusCanvas();}
-  function select(key,focus=false,additive=false){
-    selected=key;selectedEdge=null;
-    if(isSetup(key))selection.clear();else if(additive){if(selection.has(key))selection.delete(key);else selection.add(key);}else selection=new Set(key?[key]:[]);
-    for(const e of $('graph-nodes').children){const match=selection.has(e.dataset.graphNode);e.classList.toggle('selected',match);const button=e.querySelector('[data-graph-focus]');button.tabIndex=e.dataset.graphNode===key?0:-1;button.setAttribute('aria-pressed',String(match));}
-    for(const e of $('graph-setup-list').querySelectorAll('[data-graph-setup]'))e.classList.toggle('selected',e.dataset.graphSetup===key);
-    updateStatus();if(drawer==='task'&&getTask()&&$('graph-task-panel').dataset.task!==key)fillTask(getTask());if(focus)$('graph-nodes').querySelector(`[data-graph-node="${key}"] [data-graph-focus]`)?.focus({preventScroll:true});
+  function hideDrawer(){
+    drawer=null;
+    $('graph-drawer').hidden=true;
+    $('page-graph').classList.remove('drawer-open');
   }
-  function focusCanvas(){if(selected&&model.nodes.some(n=>n.id===selected))$('graph-nodes').querySelector(`[data-graph-node="${selected}"] [data-graph-focus]`)?.focus({preventScroll:true});else if(model.nodes.length)select(model.nodes[0].id,true);else $('graph-canvas').focus();}
+  function closeDrawer(){hideDrawer();updateStatus();focusCanvas();}
+  function drawSelection(){
+    const tabStop=focusedNode||model.nodes[0]?.id;
+    for(const element of $('graph-nodes').children){
+      const id=element.dataset.graphNode,pressed=selection.has(id);
+      element.classList.toggle('selected',pressed);
+      element.classList.toggle('link-source',linkFrom===id);
+      const button=element.querySelector('[data-graph-focus]');
+      button.tabIndex=id===tabStop?0:-1;
+      button.setAttribute('aria-pressed',String(pressed));
+    }
+    for(const element of $('graph-setup-list').querySelectorAll('[data-graph-setup]')){
+      element.classList.toggle('selected',element.dataset.graphSetup===selected);
+    }
+  }
+  function focusNode(id){
+    const button=$('graph-nodes').querySelector(`[data-graph-node="${id}"] [data-graph-focus]`);
+    if(!button)return;
+    focusedNode=id;
+    drawSelection();
+    button.focus({preventScroll:true});
+  }
+  function select(key,focus=false,additive=false){
+    const wasEdge=!!selectedEdge;
+    selectedEdge=null;
+    if(isSetup(key)){
+      selected=key;
+      selection.clear();
+    }else{
+      focusedNode=key;
+      if(additive){
+        if(selection.has(key))selection.delete(key);
+        else selection.add(key);
+      }else selection=new Set(key?[key]:[]);
+      selected=selection.has(key)?key:[...selection].at(-1)||null;
+    }
+    if(wasEdge){if(drawer==='edge')hideDrawer();renderEdges();}
+    if(drawer==='task'){
+      if(!selected)hideDrawer();
+      else if($('graph-task-panel').dataset.task!==selected)fillTask(getTask());
+    }
+    drawSelection();
+    updateStatus();
+    if(focus)focusNode(key);
+  }
+  function focusCanvas(){
+    const id=[focusedNode,selected,model.nodes[0]?.id].find(key=>model.nodes.some(node=>node.id===key));
+    if(id)focusNode(id);
+    else $('graph-canvas').focus({preventScroll:true});
+  }
   function addTask(setup=false,parent=null,group=false){if(group&&trail.length>=8){message('Graphs can be nested up to 8 levels deep.',true);return;}if([...levels(documentRoot)].reduce((sum,level)=>sum+level.graph.nodes.length+level.graph.setup.length,0)>=1000){message('Use at most 1,000 cards across all graph levels.',true);return;}if((setup?model.setup.length:model.nodes.length)>=(setup?100:200)){message('This graph has reached its card limit.',true);return;}const v=model.viewport,rect=$('graph-canvas').getBoundingClientRect(),visibleWidth=(rect.width||1100)-(drawer?460:0),index=model.nodes.length;let x=Math.max(-19500,Math.min(19500,(Math.max(180,visibleWidth/2)-v.x)/v.zoom-WIDTH/2)),y=Math.max(-19500,Math.min(19500,(Math.max(270,(rect.height||800)/2)-v.y)/v.zoom-HEIGHT/2));if(parent){x=parent.x+WIDTH+110;y=parent.y;}else if(model.nodes.some(n=>Math.abs(n.x-x)<45&&Math.abs(n.y-y)<45)){x+=35*(index%4+1);y+=35*(index%4+1);}const n=group?graphCard('Graph '+(model.nodes.length+1),x,y):task(setup?'Shared setup '+(model.setup.length+1):'Task '+(model.nodes.length+1),x,y);change(()=>{model[setup?'setup':'nodes'].push(n);if(parent)model.edges.push({from:parent.id,to:n.id});});openDrawer('task',n.id);}
   function connect(from,to){try{link(model,from,to);change(()=>model.edges.push({from,to}));linkFrom=null;select(to);renderCanvas();message(`${getTask(to).name} now waits for ${getTask(from).name}.`);}catch(e){message(e.message,true);}}
   function deleteTask(all=false){if(!selected&&!selection.size)return;const keys=all&&selection.size?[...selection]:[selected];change(()=>{model.nodes=model.nodes.filter(n=>!keys.includes(n.id));model.setup=model.setup.filter(n=>!keys.includes(n.id));model.edges=model.edges.filter(e=>!keys.includes(e.from)&&!keys.includes(e.to));});for(const [key,editor] of editors){const path=JSON.parse(key);if(path.slice(0,trail.length).every((id,i)=>id===trail[i])&&keys.includes(path[trail.length])){editor.destroy();editors.delete(key);}}selection.clear();selected=null;selectedEdge=null;linkFrom=null;closeDrawer();renderCanvas();renderSetup();}
-  function reset(next,savedRevision=null){closeMenus();generation++;connectionToken++;for(const editor of editors.values())editor.destroy();editors.clear();documentRoot=validate(next);trail=[];model=documentRoot;loading=false;selected=null;selection.clear();selectedEdge=null;linkFrom=null;gesture=null;dirty=false;revision=savedRevision;editRevision++;lastGroup='';pendingImport=null;$('graph-use-import').hidden=true;drawer=null;$('graph-drawer').hidden=true;$('page-graph').classList.remove('drawer-open');history.before=[];history.after=[];$('graph-saved-actions').innerHTML='';connectionState=model.egp?'ready':'idle';renderCanvas();renderSetup();if(!model.egp&&activePage)loadConnection();}
+  function reset(next,savedRevision=null){
+    validate(next);
+    closeMenus();
+    generation++;
+    connectionToken++;
+    for(const editor of editors.values())editor.destroy();
+    editors.clear();
+    documentRoot=next;
+    trail=[];
+    model=documentRoot;
+    loading=false;
+    graphLoad=null;
+    setGraphLoad('');
+    selected=null;
+    focusedNode=null;
+    selection.clear();
+    selectedEdge=null;
+    linkFrom=null;
+    discardGesture();
+    dirty=false;
+    revision=savedRevision;
+    editRevision++;
+    lastGroup='';
+    pendingImport=null;
+    $('graph-use-import').hidden=true;
+    hideDrawer();
+    history.before=[];
+    history.after=[];
+    $('graph-saved-actions').innerHTML='';
+    connectionState=model.egp?'ready':'idle';
+    renderCanvas();
+    renderSetup();
+    if(!model.egp&&activePage)loadConnection();
+  }
   function restoreHistory(next){const beforeStack=history.before,afterStack=history.after,path=[...trail];reset(next,revision);history.before=beforeStack;history.after=afterStack;dirty=true;let valid=[];for(const id of path){try{levelAt(documentRoot,[...valid,id]);valid.push(id);}catch(_){break;}}navigate(valid);updateStatus();}
   async function refreshSaved(){try{const result=await host().request('/api/task-graphs');savedGraphs=result.graphs;const select=$('graph-saved'),current=select.value;select.innerHTML='<option value="">Choose a saved graph…</option>'+result.graphs.map(g=>`<option value="${E(g.id)}">${E(g.name)} · ${g.nodes} tasks${g.legacy?' · earlier graph':''}</option>`).join('');select.value=result.graphs.some(g=>g.id===documentRoot.id)?documentRoot.id:current;if(drawer==='task'&&isGraph(getTask()))fillTask(getTask());}catch(e){message(e.message,true,'graph-file-status');}}
   async function saveGraph(){
@@ -229,7 +448,6 @@
   function zoomTo(value,x,y){const canvas=$('graph-canvas').getBoundingClientRect(),v=model.viewport,next=Math.max(.25,Math.min(2,value)),centerX=x??Math.max(100,((canvas.width||1100)-(drawer?480:0))/2),centerY=y??(canvas.height||800)/2;v.x=centerX-(centerX-v.x)*next/v.zoom;v.y=centerY-(centerY-v.y)*next/v.zoom;v.zoom=next;changed();camera();}
   function closeMenus(except=null){
     for(const menu of $('page-graph').querySelectorAll('[data-keytip-menu]'))if(menu!==except&&!menu.contains(except))menu.open=false;
-    if(!$('graph-file-menu').contains(except))$('graph-file-menu').open=false;
     if(except!==$('graph-context-menu'))$('graph-context-menu').hidden=true;
     if(!except)globalThis.PySASKeys?.hide();
   }
@@ -238,17 +456,43 @@
     if(anchor){const rect=anchor.querySelector('summary').getBoundingClientRect(),nested=anchor.parentElement.closest('[data-keytip-menu]');x=nested?rect.right+5:rect.left;y=nested?rect.top:rect.bottom+5;if(x+width>innerWidth-8&&nested)x=rect.left-width-5;}
     panel.style.left=Math.max(left,Math.min(innerWidth-width-8,x))+'px';panel.style.top=Math.max(8,Math.min(innerHeight-height-8,y))+'px';
   }
-  function positionMenus(){for(const menu of $('page-graph').querySelectorAll('[data-keytip-menu][open]'))positionPanel(menu.querySelector(':scope > .taskgraph-menu-panel'),menu);}
+  function positionMenus(){
+    for(const menu of $('page-graph').querySelectorAll('[data-keytip-menu][open]')){
+      const panel=menu.querySelector(':scope > .taskgraph-menu-panel');
+      if(panel)positionPanel(panel,menu);
+    }
+  }
   function openMenu(menu){
     closeMenus(menu);menu.open=true;for(let parent=menu.parentElement.closest('[data-keytip-menu]');parent;parent=parent.parentElement.closest('[data-keytip-menu]'))parent.open=true;positionMenus();
   }
   function clearSelection(){
-    selection.clear();selected=null;selectedEdge=null;linkFrom=null;drawer=null;$('graph-drawer').hidden=true;$('page-graph').classList.remove('drawer-open');closeMenus();renderCanvas();renderSetup();$('graph-canvas').focus({preventScroll:true});
+    selection.clear();
+    selected=null;
+    selectedEdge=null;
+    linkFrom=null;
+    hideDrawer();
+    closeMenus();
+    drawSelection();
+    renderEdges();
+    updateStatus();
+    $('graph-canvas').focus({preventScroll:true});
   }
-  function openContext(event){
-    event.preventDefault();const card=event.target.closest('[data-graph-node]');if(card&&!selection.has(card.dataset.graphNode))select(card.dataset.graphNode);
-    closeMenus();linkFrom=null;selectedEdge=null;renderEdges();updateStatus();const menu=$('graph-context-menu');menu.hidden=false;
-    const rect=card?.getBoundingClientRect()||$('graph-canvas').getBoundingClientRect();positionPanel(menu,null,event.clientX||rect.left+30,event.clientY||rect.top+30);menu.querySelector('button:not(:disabled)')?.focus({preventScroll:true});
+  function openContext(event,keyboard=false){
+    event.preventDefault();
+    const card=event.target.closest('[data-graph-node]');
+    const id=card?.dataset.graphNode||(keyboard?focusedNode:null);
+    if(id&&(keyboard?!selection.size:!selection.has(id)))select(id);
+    closeMenus();
+    linkFrom=null;
+    selectedEdge=null;
+    drawSelection();
+    renderEdges();
+    updateStatus();
+    const menu=$('graph-context-menu');
+    menu.hidden=false;
+    const rect=card?.getBoundingClientRect()||$('graph-canvas').getBoundingClientRect();
+    positionPanel(menu,null,event.clientX||rect.left+30,event.clientY||rect.top+30);
+    menu.querySelector('button:not(:disabled):not([hidden])')?.focus({preventScroll:true});
   }
   function update(state,page){if(!state)return;snapshot=state;const previous=activePage;activePage=page==='graph';if(!activePage){if(previous)closeMenus();return;}$('stream-local-files').innerHTML=(state.files||[]).filter(path=>/\.sas$/i.test(path)).map(path=>`<option value="${E(path)}"></option>`).join('');if(refreshShared){refreshShared=false;before('shared-work');model.shared_work={...state.shared_work,enabled:model.shared_work.enabled};changed();}if(!savedLoaded){savedLoaded=true;refreshSaved();if(!model.egp)loadConnection();}if(!globalThis.PySASKeys?.active)updateStatus();}
   globalThis.PySASGraph={helpers,update,focusCanvas,openMenu};renderCanvas();renderSetup();
@@ -288,19 +532,65 @@
   $('graph-select-all').addEventListener('click',()=>{selection=new Set(model.nodes.map(n=>n.id));selectedEdge=null;if(!model.nodes.some(n=>n.id===selected))selected=model.nodes[0]?.id||null;renderCanvas();});
   $('graph-align-menu').addEventListener('click',event=>{const button=event.target.closest('[data-graph-align]');if(!button||button.disabled)return;change(()=>{const aligned=align(model,[...selection],button.dataset.graphAlign);for(const node of model.nodes){const target=aligned.nodes.find(n=>n.id===node.id);node.x=target.x;node.y=target.y;}});$('graph-align-menu').open=false;focusCanvas();});
   $('graph-run').addEventListener('click',()=>runGraph());$('graph-run-task').addEventListener('click',()=>runGraph(selected));
-  $('graph-stop').addEventListener('click',async()=>{const command=runs().find(c=>activeRun(c)&&overlapsRun(c,null));if(!command)return;try{await host().request('/api/stop',{id:command.id});await host().refresh();}catch(e){message(e.message,true);}});
+  $('graph-stop').addEventListener('click',async()=>{const command=stoppableRun(runs());if(!command)return;try{await host().request('/api/stop',{id:command.id});await host().refresh();}catch(e){message(e.message,true);}});
   $('graph-inspect-run').addEventListener('click',()=>{if(lastRun)host().inspect(lastRun);});
   $('graph-refresh-sources').addEventListener('click',refreshSources);
   $('graph-zoom-in').addEventListener('click',()=>zoomTo(model.viewport.zoom*1.2));$('graph-zoom-out').addEventListener('click',()=>zoomTo(model.viewport.zoom/1.2));$('graph-zoom-reset').addEventListener('click',()=>zoomTo(1));
   $('graph-save').addEventListener('click',saveGraph);$('graph-export').addEventListener('click',exportGraph);$('graph-restore').addEventListener('click',()=>$('graph-import').click());
   $('graph-new').addEventListener('click',()=>{if(dirty&&!confirm('Start a new graph? Save or export this draft first if you want to keep it.'))return;reset(empty(snapshot?.shared_work));$('graph-file-menu').open=false;});
-  $('graph-load').addEventListener('click',async()=>{const key=$('graph-saved').value;if(!key)return;if(dirty&&!confirm('Open another graph and replace this draft?'))return;const current=generation,sentRevision=editRevision;message('Opening graph…',false,'graph-file-status');try{const result=await host().request('/api/task-graphs?id='+encodeURIComponent(key));if(current!==generation)return;if(sentRevision!==editRevision){pendingImport=result;$('graph-use-import').hidden=false;message('Graph ready. The editor changed while loading; choose Use imported graph to replace it.',false,'graph-file-status');return;}reset(result.graph,result.revision);message(result.legacy?'Earlier graph opened as a new task-plan draft. Review source definitions before saving.':'Graph opened.',false,'graph-file-status');}catch(e){message(e.message,true,'graph-file-status');}});
-  $('graph-import').addEventListener('change',async event=>{const file=event.target.files[0];event.target.value='';if(!file)return;const current=generation,sentRevision=editRevision;message('Restoring graph…',false,'graph-file-status');try{if(file.size>128*1024*1024)throw Error('Graph JSON exceeds 128 MB.');const result=await cards().upload(file,'/api/task-graph-import',snapshot?.token,text=>{if(current===generation)message(text,false,'graph-file-status');});if(current!==generation)return;if(sentRevision!==editRevision){pendingImport=result;$('graph-use-import').hidden=false;message('Graph restored. Your newer edits were kept; choose Use imported graph to replace them.',false,'graph-file-status');return;}reset(result.graph);message('Graph restored with setup, task sources, dependencies and canvas view.',false,'graph-file-status');}catch(e){if(current===generation)message(e.message,true,'graph-file-status');}});
+  async function replaceGraph(label,load){
+    if(loading||graphLoad)return;
+    const current=generation,sentRevision=editRevision;
+    pendingImport=null;
+    $('graph-use-import').hidden=true;
+    message('');
+    const job=beginGraphLoad(label);
+    function report(text,bad=false){
+      message(text,bad,'graph-file-status');
+      if(!$('graph-file-menu').open)message(text,bad);
+    }
+    try{
+      const result=await load(text=>{if(job===graphLoad)setGraphLoad(text);});
+      if(current!==generation)return;
+      if(sentRevision!==editRevision||gesture?.moved){
+        pendingImport=result;
+        $('graph-use-import').hidden=false;
+        report('The graph is ready. To keep working on the loaded copy, choose Use imported graph from File.');
+        return;
+      }
+      reset(result.graph,result.revision);
+      if(activePage)canvas.focus({preventScroll:true});
+      if(result.legacy)report('Earlier graph opened as a new draft. Review its source definitions before saving.');
+    }catch(e){
+      if(current===generation)report(e.message,true);
+    }finally{endGraphLoad(job);}
+  }
+  $('graph-load').addEventListener('click',()=>{
+    const key=$('graph-saved').value;
+    if(!key||dirty&&!confirm('Open another graph and replace this draft?'))return;
+    const name=savedGraphs.find(graph=>graph.id===key)?.name||'saved graph';
+    replaceGraph(`Opening ${name}…`,()=>host().request('/api/task-graphs?id='+encodeURIComponent(key)));
+  });
+  $('graph-import').addEventListener('change',event=>{
+    const file=event.target.files[0];
+    event.target.value='';
+    if(!file)return;
+    replaceGraph(`Restoring ${file.name}…`,progress=>{
+      if(file.size>128*1024*1024)throw Error('Graph JSON exceeds 128 MB.');
+      return cards().upload(file,'/api/task-graph-import',snapshot?.token,progress);
+    });
+  });
   $('graph-use-import').addEventListener('click',()=>{if(pendingImport){const result=pendingImport;reset(result.graph,result.revision);}});
   $('graph-check').addEventListener('click',async()=>{try{validate(documentRoot);const current=generation,sent=editRevision;const result=await host().request('/api/task-graph-check',{graph:clean(documentRoot)});if(current!==generation||sent!==editRevision)return;const incomplete=[...levels(documentRoot)].reduce((sum,level)=>sum+[...level.graph.setup,...level.graph.nodes].filter(n=>!isGraph(n)&&taskIssues(n,level.path).length).length+level.graph.nodes.filter(n=>isGraph(n)&&!n.graph.nodes.length).length,0);message(`${result.nodes} cards · ${result.edges} dependencies · no cycles. ${incomplete?incomplete+' card(s) still need definition.':'All source cards are defined.'}`);}catch(e){message(e.message,true);}});
   const canvas=$('graph-canvas');
   for(const menu of $('page-graph').querySelectorAll('[data-keytip-menu]'))menu.querySelector('summary').addEventListener('click',event=>{event.preventDefault();const opened=menu.open;if(opened){menu.open=false;for(const child of menu.querySelectorAll('[data-keytip-menu]'))child.open=false;}else openMenu(menu);});
-  $('page-graph').addEventListener('click',event=>{const button=event.target.closest('button');if(button?.closest('[data-keytip-menu]')){closeMenus();if(selected)focusCanvas();else canvas.focus({preventScroll:true});}});
+  $('page-graph').addEventListener('click',event=>{
+    const menu=event.target.closest('button')?.closest('[data-keytip-menu]');
+    if(menu&&menu.id!=='graph-file-menu'){
+      closeMenus();
+      focusCanvas();
+    }
+  });
   $('graph-context-menu').addEventListener('click',event=>{
     const button=event.target.closest('button');if(!button||button.disabled)return;
     const relation=button.dataset.graphRelated,action=button.dataset.graphContext;closeMenus();
@@ -313,26 +603,239 @@
   document.addEventListener('pointerdown',event=>{if(!activePage)return;const keep=event.target.closest('[data-keytip-menu],#graph-context-menu,#graph-file-menu');closeMenus(keep);},true);
   function menuOwner(el){return el.matches('summary')&&el.parentElement?.hasAttribute('data-keytip-menu')?el.parentElement.parentElement.closest('[data-keytip-menu]'):el.closest('[data-keytip-menu]');}
   $('page-graph').addEventListener('keydown',event=>{
-    if(globalThis.PySASKeys?.active)return;
+    if(globalThis.PySASKeys?.active||event.altKey||event.target.matches('input,textarea,select'))return;
     const context=event.target.closest('#graph-context-menu'),menu=context||menuOwner(event.target)||(event.target.matches('summary')&&event.target.parentElement.hasAttribute('data-keytip-menu')?event.target.parentElement:null);if(!menu||(!context&&!menu.open))return;
     const items=Array.from(menu.querySelectorAll('button,summary')).filter(el=>!el.disabled&&!el.hidden&&(context||menuOwner(el)===menu)),index=items.indexOf(event.target);let next=null;
     if(event.key==='ArrowDown')next=(index+1)%items.length;else if(event.key==='ArrowUp')next=(index-1+items.length)%items.length;else if(event.key==='Home')next=0;else if(event.key==='End')next=items.length-1;
     else if(event.key==='ArrowRight'&&event.target.matches('summary')){event.preventDefault();const child=event.target.parentElement;openMenu(child);Array.from(child.querySelectorAll('button,summary')).find(el=>!el.disabled&&menuOwner(el)===child)?.focus();return;}
-    else if(event.key==='Escape'||event.key==='ArrowLeft'){event.preventDefault();event.stopPropagation();if(context){closeMenus();canvas.focus({preventScroll:true});}else{menu.open=false;for(const child of menu.querySelectorAll('[data-keytip-menu]'))child.open=false;menu.querySelector('summary').focus();}return;}
+    else if(event.key==='Escape'||event.key==='ArrowLeft'){event.preventDefault();event.stopPropagation();if(context){if(event.key==='Escape')clearSelection();else{closeMenus();canvas.focus({preventScroll:true});}}else{menu.open=false;for(const child of menu.querySelectorAll('[data-keytip-menu]'))child.open=false;menu.querySelector('summary').focus();}return;}
     if(next!==null&&items.length){event.preventDefault();event.stopPropagation();items[next].focus();}
   });
-  canvas.addEventListener('contextmenu',openContext);
-  canvas.addEventListener('keydown',event=>{if(event.key==='ContextMenu'||event.key==='F10'&&event.shiftKey){event.stopPropagation();openContext(event);}});
-  canvas.addEventListener('click',event=>{if(ignoreClick){ignoreClick=false;return;}const edge=event.target.closest('[data-graph-edge]');if(edge){selectedEdge=model.edges[Number(edge.dataset.graphEdge)];selected=null;selection.clear();linkFrom=null;renderCanvas();openDrawer('edge');return;}const card=event.target.closest('[data-graph-node]');if(!card){if(!event.target.closest('button'))clearSelection();return;}const key=card.dataset.graphNode;if(event.shiftKey||event.ctrlKey||event.metaKey){select(key,true,true);return;}if(event.target.closest('[data-open-graph]')){enterGraph(key);return;}if(event.target.closest('[data-edit-task]')){openDrawer('task',key);return;}const port=event.target.closest('[data-port]');if(port){if(port.dataset.port==='out'){select(key);linkFrom=linkFrom===key?null:key;renderCanvas();}else if(linkFrom)connect(linkFrom,key);else{select(key);message('Choose a prerequisite task, click its right-hand port, then this input.');}return;}if(linkFrom&&linkFrom!==key){connect(linkFrom,key);return;}select(key,true);});
-  canvas.addEventListener('dblclick',event=>{const card=event.target.closest('[data-graph-node]');if(card){const key=card.dataset.graphNode;if(isGraph(getTask(key)))enterGraph(key);else openDrawer('task',key);}});
-  function worldPoint(event){const rect=canvas.getBoundingClientRect(),v=model.viewport;return {x:(event.clientX-rect.left-v.x)/v.zoom,y:(event.clientY-rect.top-v.y)/v.zoom};}
-  canvas.addEventListener('pointerdown',event=>{if(event.button!==0)return;const card=event.target.closest('[data-graph-node]'),port=event.target.closest('[data-port]');if(port?.dataset.port==='out'){const point=worldPoint(event);gesture={kind:'link',pointer:event.pointerId,from:card.dataset.graphNode,worldX:point.x,worldY:point.y,startX:event.clientX,startY:event.clientY,moved:false};}else{if(port||event.target.closest('[data-edit-task],[data-graph-edge]'))return;if(linkFrom)return;if(!card&&event.target.closest('button'))return;if(card&&(event.shiftKey||event.ctrlKey||event.metaKey))return;if(card&&!selection.has(card.dataset.graphNode))select(card.dataset.graphNode);gesture={kind:card?'node':'pan',pointer:event.pointerId,id:card?.dataset.graphNode,startX:event.clientX,startY:event.clientY,x:card?getTask(card.dataset.graphNode).x:model.viewport.x,y:card?getTask(card.dataset.graphNode).y:model.viewport.y,moved:false,positions:card?model.nodes.filter(n=>selection.has(n.id)).map(n=>({id:n.id,x:n.x,y:n.y})):[]};}canvas.setPointerCapture?.(event.pointerId);event.preventDefault();});
-  canvas.addEventListener('pointermove',event=>{if(!gesture||gesture.pointer!==event.pointerId)return;const g=gesture,dx=event.clientX-g.startX,dy=event.clientY-g.startY;if(Math.abs(dx)+Math.abs(dy)>4)g.moved=true;if(g.kind==='link'){const p=worldPoint(event);g.worldX=p.x;g.worldY=p.y;renderEdges();}else if(g.kind==='node'){for(const original of g.positions){const n=getTask(original.id);if(!n)continue;n.x=Math.round(Math.max(-100000,Math.min(100000,original.x+dx/model.viewport.zoom)));n.y=Math.round(Math.max(-100000,Math.min(100000,original.y+dy/model.viewport.zoom)));const e=canvas.querySelector(`[data-graph-node="${n.id}"]`);if(e){e.style.left=n.x+'px';e.style.top=n.y+'px';}}renderEdges();}else{model.viewport.x=Math.max(-100000,Math.min(100000,g.x+dx));model.viewport.y=Math.max(-100000,Math.min(100000,g.y+dy));camera();}});
-  function endGesture(event,cancel=false){if(!gesture||gesture.pointer!==event.pointerId)return;const g=gesture;gesture=null;try{canvas.releasePointerCapture?.(event.pointerId);}catch(_){}if(g.kind==='link'){if(g.moved&&!cancel){const target=document.elementFromPoint?.(event.clientX,event.clientY)?.closest('[data-graph-node]');if(target&&target.dataset.graphNode!==g.from)connect(g.from,target.dataset.graphNode);else message('Drop on a different task to create a dependency.');ignoreClick=true;}renderEdges();return;}if(cancel){if(g.kind==='node'){for(const original of g.positions)Object.assign(getTask(original.id),original);}else if(g.kind==='pan'){model.viewport.x=g.x;model.viewport.y=g.y;}renderCanvas();return;}if(g.moved){if(g.kind==='node'){const old=clone(documentRoot);for(const original of g.positions)Object.assign(levelAt(old,trail).nodes.find(n=>n.id===original.id),original);history.push(old);}changed();ignoreClick=true;renderCanvas();}}
-  canvas.addEventListener('pointerup',event=>endGesture(event));canvas.addEventListener('pointercancel',event=>endGesture(event,true));
-  canvas.addEventListener('wheel',event=>{event.preventDefault();const rect=canvas.getBoundingClientRect();if(event.ctrlKey||event.metaKey)zoomTo(model.viewport.zoom*Math.exp(-event.deltaY*.004),event.clientX-rect.left,event.clientY-rect.top);else{model.viewport.x=Math.max(-100000,Math.min(100000,model.viewport.x-event.deltaX));model.viewport.y=Math.max(-100000,Math.min(100000,model.viewport.y-event.deltaY));changed();camera();}},{passive:false});
-  canvas.addEventListener('keydown',event=>{if(event.target.matches('input,textarea,select'))return;if(event.key==='Enter'&&event.target.closest('button')&&!event.target.hasAttribute('data-graph-focus'))return;if(event.key==='Enter'&&event.target.closest('[data-graph-edge]')){event.preventDefault();selectedEdge=model.edges[Number(event.target.dataset.graphEdge)];openDrawer('edge');return;}if((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==='a'){event.preventDefault();selection=new Set(model.nodes.map(n=>n.id));selectedEdge=null;if(!model.nodes.some(n=>n.id===selected))selected=model.nodes[0]?.id||null;renderCanvas();return;}if(!['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Enter','Delete','Escape'].includes(event.key))return;event.preventDefault();if(event.key==='Escape'){linkFrom=null;if(drawer)closeDrawer();renderCanvas();return;}if(event.key==='Enter'){if(linkFrom&&selected&&linkFrom!==selected)connect(linkFrom,selected);else if(selected){if(isGraph(getTask()))enterGraph(selected);else openDrawer('task',selected);}else focusCanvas();return;}if(event.key==='Delete'){if(selectedEdge)$('graph-remove-edge').click();else deleteTask(true);return;}if(event.ctrlKey||event.metaKey){const targets=model.nodes.filter(n=>selection.has(n.id));if(!targets.length)return;const distance=event.shiftKey?50:10;change(()=>{for(const n of targets){n.x=Math.max(-100000,Math.min(100000,n.x+(event.key==='ArrowLeft'?-distance:event.key==='ArrowRight'?distance:0)));n.y=Math.max(-100000,Math.min(100000,n.y+(event.key==='ArrowUp'?-distance:event.key==='ArrowDown'?distance:0)));}},'move-'+targets.map(n=>n.id).join('-'));}else select(nearest(model.nodes,selected,event.key),true);});
-  document.addEventListener('keydown',event=>{if(!activePage||globalThis.PySASKeys?.active||$('details-dialog')?.open)return;const editing=event.target.matches('input,textarea,select');if(!editing&&event.altKey&&event.key==='ArrowLeft'&&trail.length){event.preventDefault();const id=trail.at(-1);navigate(trail.slice(0,-1),id);return;}if((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==='s'){event.preventDefault();saveGraph();return;}if(!editing&&(event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==='z'){event.preventDefault();$(event.shiftKey?'graph-redo':'graph-undo').click();}if(event.key==='Escape'&&!editing){if(linkFrom){linkFrom=null;renderCanvas();}else if(drawer)closeDrawer();}});
+  canvas.addEventListener('contextmenu',event=>openContext(event));
+  canvas.addEventListener('focusin',event=>{
+    if(!event.target.matches('[data-graph-focus]'))return;
+    const id=event.target.closest('[data-graph-node]').dataset.graphNode;
+    if(focusedNode!==id){focusedNode=id;drawSelection();}
+  });
+  canvas.addEventListener('click',event=>{
+    if(ignoreClick){ignoreClick=false;return;}
+    const edge=event.target.closest('[data-graph-edge]');
+    if(edge){
+      selectedEdge=model.edges[Number(edge.dataset.graphEdge)];
+      selected=null;
+      selection.clear();
+      linkFrom=null;
+      drawSelection();
+      renderEdges();
+      openDrawer('edge');
+      return;
+    }
+    const card=event.target.closest('[data-graph-node]');
+    if(!card){if(!event.target.closest('button'))clearSelection();return;}
+    const key=card.dataset.graphNode;
+    if(event.target.closest('[data-open-graph]')){enterGraph(key);return;}
+    if(event.target.closest('[data-edit-task]')){openDrawer('task',key);return;}
+    if(event.shiftKey||event.ctrlKey||event.metaKey){select(key,true,true);return;}
+    const port=event.target.closest('[data-port]');
+    if(port?.dataset.port==='out'){
+      select(key,true);
+      linkFrom=linkFrom===key?null:key;
+      renderCanvas();
+    }else if(linkFrom&&linkFrom!==key)connect(linkFrom,key);
+    else{
+      select(key,true);
+      if(port)message('Choose a prerequisite task, click its right-hand port, then this input.');
+    }
+  });
+  canvas.addEventListener('dblclick',event=>{
+    if(event.target.closest('[data-open-graph],[data-edit-task],[data-port]'))return;
+    const card=event.target.closest('[data-graph-node]');
+    if(!card)return;
+    const key=card.dataset.graphNode;
+    if(isGraph(getTask(key)))enterGraph(key);
+    else openDrawer('task',key);
+  });
+  function worldPoint(event){
+    const rect=canvas.getBoundingClientRect(),v=model.viewport;
+    return {x:(event.clientX-rect.left-v.x)/v.zoom,y:(event.clientY-rect.top-v.y)/v.zoom};
+  }
+  const limitPosition=value=>Math.max(-100000,Math.min(100000,value));
+  canvas.addEventListener('pointerdown',event=>{
+    if(event.button!==0||gesture)return;
+    ignoreClick=false;
+    const card=event.target.closest('[data-graph-node]'),port=event.target.closest('[data-port]');
+    const start={pointer:event.pointerId,startX:event.clientX,startY:event.clientY,moved:false};
+    if(port?.dataset.port==='out'){
+      const point=worldPoint(event);
+      gesture={...start,kind:'link',from:card.dataset.graphNode,worldX:point.x,worldY:point.y};
+      return;
+    }
+    if(port||event.target.closest('[data-open-graph],[data-edit-task],[data-graph-edge]')||linkFrom)return;
+    if(card&&(event.shiftKey||event.ctrlKey||event.metaKey))return;
+    if(!card&&event.target.closest('button'))return;
+    const view=model.viewport;
+    gesture=card?{...start,kind:'node',id:card.dataset.graphNode,positions:[]}:{...start,kind:'pan',x:view.x,y:view.y};
+    // Capturing here would retarget a normal click to the canvas, including
+    // clicks on card controls. Capture only after the gesture becomes a drag.
+  });
+  window.addEventListener('pointermove',event=>{
+    if(!gesture||gesture.pointer!==event.pointerId)return;
+    const drag=gesture,dx=event.clientX-drag.startX,dy=event.clientY-drag.startY;
+    if(!drag.moved){
+      if(Math.abs(dx)+Math.abs(dy)<=4)return;
+      drag.moved=true;
+      if(drag.kind==='node'){
+        if(selection.has(drag.id))focusNode(drag.id);
+        else select(drag.id,true);
+        drag.positions=model.nodes.filter(node=>selection.has(node.id)).map(({id,x,y})=>({id,x,y}));
+      }
+      try{canvas.setPointerCapture?.(event.pointerId);}catch(_){/* Window handlers still receive the drag. */}
+    }
+    if(drag.kind==='link'){
+      const point=worldPoint(event);
+      drag.worldX=point.x;
+      drag.worldY=point.y;
+      renderEdges();
+    }else if(drag.kind==='node'){
+      for(const original of drag.positions){
+        const node=getTask(original.id);
+        if(!node)continue;
+        node.x=Math.round(limitPosition(original.x+dx/model.viewport.zoom));
+        node.y=Math.round(limitPosition(original.y+dy/model.viewport.zoom));
+        const element=canvas.querySelector(`[data-graph-node="${node.id}"]`);
+        if(element){element.style.left=node.x+'px';element.style.top=node.y+'px';}
+      }
+      renderEdges();
+    }else{
+      model.viewport.x=limitPosition(drag.x+dx);
+      model.viewport.y=limitPosition(drag.y+dy);
+      camera();
+    }
+  });
+  function discardGesture(){
+    const drag=gesture;
+    gesture=null;
+    if(drag?.moved)try{canvas.releasePointerCapture?.(drag.pointer);}catch(_){/* Pointer already released. */}
+  }
+  function endGesture(event,cancelled=false){
+    if(!gesture||gesture.pointer!==event.pointerId)return;
+    const drag=gesture;
+    discardGesture();
+    if(!drag.moved)return;
+    ignoreClick=!cancelled;
+    if(drag.kind==='link'){
+      if(!cancelled){
+        const target=document.elementFromPoint?.(event.clientX,event.clientY)?.closest('[data-graph-node]');
+        if(target&&target.dataset.graphNode!==drag.from)connect(drag.from,target.dataset.graphNode);
+        else message('Drop on a different task to create a dependency.');
+      }
+      renderEdges();
+      return;
+    }
+    if(cancelled){
+      if(drag.kind==='node'){
+        for(const original of drag.positions){const node=getTask(original.id);if(node)Object.assign(node,original);}
+      }else{
+        model.viewport.x=drag.x;
+        model.viewport.y=drag.y;
+      }
+    }else{
+      if(drag.kind==='node'){
+        const old=clone(documentRoot),level=levelAt(old,trail);
+        for(const original of drag.positions){const node=level.nodes.find(n=>n.id===original.id);if(node)Object.assign(node,original);}
+        history.push(old);
+      }
+      changed();
+    }
+    renderCanvas();
+  }
+  window.addEventListener('pointerup',endGesture);
+  window.addEventListener('pointercancel',event=>endGesture(event,true));
+  function panBy(x,y){
+    model.viewport.x=limitPosition(model.viewport.x+x);
+    model.viewport.y=limitPosition(model.viewport.y+y);
+    changed();
+    camera();
+  }
+  canvas.addEventListener('wheel',event=>{
+    event.preventDefault();
+    if(event.ctrlKey||event.metaKey){
+      const rect=canvas.getBoundingClientRect();
+      zoomTo(model.viewport.zoom*Math.exp(-event.deltaY*.004),event.clientX-rect.left,event.clientY-rect.top);
+    }else panBy(-event.deltaX,-event.deltaY);
+  },{passive:false});
+  const directions={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]};
+  canvas.addEventListener('keydown',event=>{
+    if(globalThis.PySASKeys?.active||event.altKey)return;
+    const {key,target}=event;
+    if(key==='ContextMenu'||key==='F10'&&event.shiftKey){openContext(event,true);return;}
+    if(key==='Escape'){event.preventDefault();clearSelection();return;}
+    const modified=event.ctrlKey||event.metaKey;
+    if(modified&&key.toLowerCase()==='a'){event.preventDefault();$('graph-select-all').click();return;}
+    const focused=target.closest('[data-graph-node]')?.dataset.graphNode||focusedNode;
+    const isSpace=key===' '||key==='Spacebar';
+    if((key==='Enter'||isSpace)&&target.closest('button')&&!target.hasAttribute('data-graph-focus'))return;
+    if(key==='Enter'){
+      event.preventDefault();
+      if(target.closest('[data-graph-edge]')){
+        selectedEdge=model.edges[Number(target.dataset.graphEdge)];
+        selection.clear();selected=null;linkFrom=null;
+        drawSelection();renderEdges();openDrawer('edge');
+      }else if(linkFrom&&focused&&linkFrom!==focused)connect(linkFrom,focused);
+      else if(focused&&isGraph(getTask(focused)))enterGraph(focused);
+      else if(focused)openDrawer('task',focused);
+      else focusCanvas();
+      return;
+    }
+    if(isSpace){
+      event.preventDefault();
+      const id=focused||model.nodes[0]?.id;
+      if(id&&!event.repeat)select(id,true,true);
+      return;
+    }
+    if(key==='Delete'){
+      event.preventDefault();
+      if(selectedEdge)$('graph-remove-edge').click();
+      else deleteTask(true);
+      return;
+    }
+    if(!Object.hasOwn(directions,key))return;
+    event.preventDefault();
+    if(!modified){
+      const neighbor=nearest(model.nodes,focused,key);
+      if(neighbor)focusNode(neighbor);
+      return;
+    }
+    const targets=model.nodes.filter(node=>selection.size?selection.has(node.id):node.id===focused);
+    if(!targets.length)return;
+    const distance=event.shiftKey?50:10,[dx,dy]=directions[key];
+    change(()=>{
+      for(const node of targets){
+        node.x=limitPosition(node.x+dx*distance);
+        node.y=limitPosition(node.y+dy*distance);
+      }
+    },'move-'+targets.map(node=>node.id).join('-'));
+  });
+  document.addEventListener('keydown',event=>{
+    if(event.defaultPrevented||!activePage||globalThis.PySASKeys?.active||!$('details-dialog').hidden||document.querySelector('dialog[open]'))return;
+    const editing=event.target.matches('input,textarea,select,[contenteditable="true"]');
+    const {key}=event;
+    if(!editing&&event.altKey&&!event.ctrlKey&&!event.metaKey){
+      if(key==='Backspace'&&trail.length){event.preventDefault();$('graph-parent').click();}
+      else if(Object.hasOwn(directions,key)){
+        const [dx,dy]=directions[key],distance=event.shiftKey?192:80;
+        event.preventDefault();
+        panBy(-dx*distance,-dy*distance);
+      }
+      return;
+    }
+    if((event.ctrlKey||event.metaKey)&&key.toLowerCase()==='s'){event.preventDefault();saveGraph();return;}
+    if(!editing&&(event.ctrlKey||event.metaKey)&&key.toLowerCase()==='z'){
+      event.preventDefault();
+      $(event.shiftKey?'graph-redo':'graph-undo').click();
+    }
+    if(key==='Escape'&&!editing){event.preventDefault();clearSelection();}
+  });
   window.addEventListener('beforeunload',event=>{if(dirty){event.preventDefault();event.returnValue='';}});
   window.addEventListener('resize',()=>{closeMenus();});
   if(typeof ResizeObserver!=='undefined')new ResizeObserver(entries=>{$('graph-setup-strip').style.top=(entries[0].contentRect.height+36)+'px';positionMenus();}).observe($('page-graph').querySelector('.taskgraph-topbar'));

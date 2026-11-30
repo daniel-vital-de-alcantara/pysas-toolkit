@@ -175,7 +175,7 @@ and listed in the parent log. Select all dependencies adds all upstream tasks;
 Select prerequisites adds immediate upstream tasks; Select all dependents adds
 all downstream tasks. Setup always applies. Run again preserves the exact scope.
 
-Runs open Overview immediately during preparation. Inspect the whole run and
+Graph launches stay on the canvas, with Preparing run shown on the submitted cards. Inspect the whole run and
 individual tasks for elapsed time, source, logs, results, Copy/Download and ZIP.
 The parent `run.log` consolidates task logs. Run again creates a fresh run from
 saved choices and current linked sources. This version does not resume graph

@@ -97,9 +97,9 @@
     if(level==="root"){
       candidates=Array.from(document.querySelectorAll('[data-page]')).map(el=>({el,code:navigation[el.dataset.page]}));
       for(const [id,code] of [['refresh','U'],['quit-app','Q'],['page-title','X']]){
-        const el=(id==='page-title'?document.getElementById('keyboard-help'):null)||document.getElementById(id);if(el)candidates.push({el,code,action:id==='page-title'?()=>show('page'):null});
+        const el=(id==='page-title'?document.getElementById(page.id==='page-graph'?'graph-canvas':'keyboard-help'):null)||document.getElementById(id);if(el)candidates.push({el,code,action:id==='page-title'?()=>show('page'):null});
       }
-      if(!dialog&&page.id==='page-graph')for(const [id,code] of [['graph-home-menu','H'],['graph-view-menu','W']]){
+      if(!dialog&&page.id==='page-graph')for(const [id,code] of [['graph-file-menu','F'],['graph-home-menu','H'],['graph-view-menu','W']]){
         const menu=document.getElementById(id),el=menu?.querySelector('summary');if(el)candidates.push({el,code,action:()=>showMenu(menu)});
       }
     }else if(settingsMenu){
@@ -116,7 +116,7 @@
     candidates=candidates.filter(({el,code,offscreen})=>code&&!el.disabled&&visible(el)&&(offscreen||viewport(el)));
     api.active=true;layer=document.createElement('div');layer.className='keytips';layer.setAttribute('aria-hidden','true');
     const help=document.createElement('div');help.className='keytips-help';
-    help.textContent=settingsMenu?'Settings · F Folders · D Defaults · W Shared WORK · I Inbox watcher · S Storage · U Uploads · B Backups · P Power · Esc back':level==='section'?`Settings › ${label(section.querySelector('summary'))} · Choose an action · Esc sections`:level==='menu'?`${label(section.querySelector('summary'))} · Choose a command · Esc back`:level==='root'?(page.id==='page-graph'?'Graph · H Home · W View · X page commands · Esc cancel':'Choose a page · X page commands · Esc cancel'):'Choose a command or list · Lists: ↑ ↓ then Enter · Esc back';layer.append(help);
+    help.textContent=settingsMenu?'Settings · F Folders · D Defaults · W Shared WORK · I Inbox watcher · S Storage · U Uploads · B Backups · P Power · Esc back':level==='section'?`Settings › ${label(section.querySelector('summary'))} · Choose an action · Esc sections`:level==='menu'?`${label(section.querySelector('summary'))} · Choose a command · Esc back`:level==='root'?(page.id==='page-graph'?'Graph · F File · H Home · W View · X page commands · Esc cancel':'Choose a page · X page commands · Esc cancel'):'Choose a command or list · Lists: ↑ ↓ then Enter · Esc back';layer.append(help);
     entries=candidates.map(entry=>{
       const {el,code}=entry,badge=document.createElement('span');badge.className='keytip';badge.textContent=code;
       const anchor=el.type==='file'&&el.closest('label')?el.closest('label'):el,rect=anchor.getBoundingClientRect();

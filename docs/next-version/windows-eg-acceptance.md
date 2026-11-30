@@ -86,10 +86,17 @@ Status: target-environment checks pending. The user authorized publishing testin
 
 ## Nested graphs (preview.42)
 
-- Add a graph card and open it with its drawer, double-click and keyboard Enter. Build multiple levels and return with Back, Alt+Left and breadcrumbs. Check each viewport, links, names and source edits survive save/restore and Undo/Redo across levels. Check narrow windows, scaling and Alt menu placement.
+- Add a graph card and open it with its drawer, double-click and keyboard Enter. Build multiple levels and return with Back, Alt+Backspace and breadcrumbs. Check each viewport, links, names and source edits survive save/restore and Undo/Redo across levels. Check narrow windows, scaling and Alt menu placement.
 - Copy the same saved graph into two cards. Edit one and verify the other/saved graph is unaffected. Replace a card from JSON, navigate during that read, and check the response attaches to the correct card. Changes made after a read starts must be retained. Save an inner level to the library and reuse it in another orchestration.
 - Test A → inner graph → Z with inner branches, joins and another nested graph. Z waits for every inner task to succeed. Verify parent/child setup order in actual submitted source, with repeated local IDs/names across graphs. Test inherited and explicit connections and WORK choices.
 - Run a graph with outer limit 3 and inner limits 1 and 2; verify the count of actual SAS sessions stays within both limits. Failure blocks inner and outer dependents; independent branches finish. Stop an inner graph while a sibling runs, stop one inner source file, and stop the whole outer run.
 - Inspect a completed inner graph while another outer branch is running. Its consolidated log, child task statuses, elapsed time, outputs, Copy/Download and ZIP must already be usable. Inspect the same folders offline after restart and after a saved-data restore.
-- Run selected at different levels, Run this graph only and Run again. Ancestor setup and exact scopes must persist. A full outer run conflicts with an active child; disjoint scopes can run independently. Check qualified node badges and stop controls identify the right branch.
+- Run selected at different levels, Run this graph only and Run again. Ancestor setup and exact scopes must persist. A new full outer run conflicts with active child tasks. A finished or failed branch can be selected and relaunched while a different branch continues. Check qualified node badges and stop controls identify the right branch.
 - Export/import the whole hierarchy with uploaded SAS/EGP assets, and test previous flat version 1 templates. New version 2 definitions should be rejected clearly by older previews rather than edited with their contents removed. Verify timing reuse and remaining estimates for serial, parallel, partially known and overrun cases.
+
+## Graph canvas polish (preview.43)
+
+- Click a card to select it and use its Open graph button. Drag a card and use the connection ports to confirm clicks and drags remain distinct. The canvas shows the graph name while opening a saved or nested graph.
+- Check arrow focus, Space selection, Ctrl+arrow card movement, Alt+arrow panning, Escape, Alt+Backspace and the Alt → F File commands.
+- Launch a graph and confirm the canvas stays open. Submitted cards show preparation, then task status and elapsed time. Run selected should label only the selected scope and its containing cards.
+- Run two branches. After one fails and its descendants are blocked, select the failed branch and retry while the other is still running. Check that preparing, queued and running cards retain duplicate protection. Inspect the independent retry and original results.

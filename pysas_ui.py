@@ -40,7 +40,7 @@ import ui_storage
 import windows_clipboard
 from ui_support import KeepAwake, receive_upload, UPLOAD_LIMIT, launch_app_window
 
-VERSION = "0.4.0-preview.42"
+VERSION = "0.4.0-preview.43"
 APP_DIR = Path(__file__).resolve().parent
 ACTIVE = {"RUNNING", "STOPPING"}
 TEXT_SUFFIXES = {".sas", ".log", ".txt", ".csv", ".tsv", ".json", ".html", ".htm", ".xml"}
@@ -590,7 +590,14 @@ class Workbench:
                 raise ValueError("The watcher is already running in this workbench.")
             if data.get("graph_id") and any(c["id"] != reserved_id and c.get("graph_id") == data["graph_id"] and c["status"] in ACTIVE for c in self.commands.values()):
                 raise ValueError("This graph is already running. Stop it or wait for it to finish.")
-            if task_graph and ui_task_graph.conflicts(self.commands.values(),graph_prepared[1]['id'],ui_task_graph.selection_ids(data.get('task_id'),data.get('task_ids')),reserved_id,graph_path=data.get('graph_path')):raise ValueError('This graph or one of the selected tasks is already running.')
+            if task_graph:
+                graph_folder, graph_document, graph_manifest = graph_prepared
+                graph_scope = ui_task_graph.selection_ids(data.get('task_id'), data.get('task_ids'))
+                graph_path = ui_task_graph.path_ids(data.get('graph_path'))
+                task_paths = [task['node_path'] for task in graph_manifest['tasks'] if task.get('kind') != 'graph']
+                if ui_task_graph.conflicts(self.commands.values(), graph_document['id'], graph_scope, reserved_id,
+                                           graph_path=graph_path, task_paths=task_paths):
+                    raise ValueError('One of these tasks is already running, preparing, or queued in another run.')
             if action.startswith('bundle-'):
                 bundle_root = str(self.code_root(data.get('code_root')))
                 if any(c['id'] != reserved_id and c.get('action','').startswith('bundle-') and c.get('status') in ACTIVE and os.path.normcase(c.get('code_root') or str(self.root)) == os.path.normcase(bundle_root) for c in self.commands.values()):
@@ -601,7 +608,6 @@ class Workbench:
                 display_name = stream_document["name"]
                 args = [str(stream_folder)]
             if task_graph:
-                graph_folder,graph_document,graph_manifest=graph_prepared
                 display_name=self.display_name(data.get('display_name','')) or graph_document['name'];args=[str(graph_folder)]
             if reserved_id and self.launches.cancelled(reserved_id): raise InterruptedError('Cancelled before submission.')
             identifier = reserved_id or uuid.uuid4().hex
@@ -614,7 +620,9 @@ class Workbench:
             if reserved:
                 item.update(started=reserved['started'], launch_request=reserved.get('launch_request'), preparing=False)
             item["graph_id"] = data.get("graph_id")
-            if task_graph:item.update(graph_id=graph_document['id'],graph_task_id=data.get('task_id'),graph_task_ids=ui_task_graph.selection_ids(data.get('task_id'),data.get('task_ids')),graph_run_path=ui_task_graph.path_ids(data.get('graph_path')),workers=graph_manifest['workers'])
+            if task_graph:
+                item.update(graph_id=graph_document['id'], graph_task_id=data.get('task_id'), graph_task_ids=graph_scope,
+                            graph_run_path=graph_path, workers=graph_manifest['workers'])
             item["default_name"] = item["name"]
             if task_graph:item['default_name']=graph_document['name']
             item["display_name"] = display_name
