@@ -26,16 +26,16 @@ function empty(title, text) { return `<div class="empty"><span class="empty-icon
 function readOnlyTable(headers,rows,label){return table(headers,rows).replace('<div class="table-wrap">',`<div class="table-wrap" tabindex="0" role="region" aria-label="${esc(label)}">`);}
 function table(headers, rows) { return `<div class="table-wrap"><table><thead><tr>${headers.map(h=>`<th>${h}</th>`).join("")}</tr></thead><tbody>${rows.join("")}</tbody></table></div>`; }
 async function api(path, data, {asFile=false}={}) { const response = await fetch(path, data === undefined ? {} : {method:"POST",headers:{"Content-Type":"application/json","X-PySAS-Token":state?.token || ""},body:JSON.stringify(data)}); if(response.ok&&asFile)return response.blob(); const result = await response.json(); if (!response.ok) throw new Error(result.error || "Request failed"); return result; }
-async function saveGraphFile(graph,{portable=false,current=()=>true}={}) {
+async function saveGraphFile(graph,{current=()=>true}={}) {
   const stem=graph.name.trim().replace(/[^\p{L}\p{N} _-]/gu,'_').slice(0,80).trim()||'graph';
-  const name=stem+(portable?'.portable.graph.json':'.graph.json');
+  const name=stem+'.graph.json';
   let handle;
   if(typeof window.showSaveFilePicker==='function'){
     try{handle=await window.showSaveFilePicker({suggestedName:name,types:[{description:'PySAS graph JSON',accept:{'application/json':['.json']}}]});}
     catch(e){if(e.name==='AbortError')return null;if(!['SecurityError','NotSupportedError'].includes(e.name))throw e;}
   }
   if(!current())return null;
-  const blob=portable?await api('/api/task-graph-export',{graph},{asFile:true}):new Blob([JSON.stringify(graph,null,2)+'\n'],{type:'application/json'});
+  const blob=await api('/api/task-graph-file',{graph},{asFile:true});
   if(!current())return null;
   if(handle){
     const file=await handle.createWritable();

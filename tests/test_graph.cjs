@@ -40,15 +40,17 @@ function harness(t,{automatic=true}={}){
       if(url==='/api/task-graph-refresh')return {graph:data.graph};
       if(url==='/api/submit')return {id:'graph-run-1'};
       if(url==='/api/stop')return {ok:true};
-      if(url==='/api/task-graph-export')return {...data.graph,assets:{}};
+      if(url==='/api/task-graph-file')return data.graph;
+      if(url==='/api/task-graph-history')return {cards:[]};
+      if(url==='/api/task-graph-browse')return {file:{...ref('linked'+data.suffix),origin_path:'C:/code/linked'+data.suffix}};
       if(url==='/api/task-graph-check')return {nodes:data.graph.nodes.length,setup:data.graph.setup.length,edges:data.graph.edges.length};
       if(url==='/api/stream-job'){const custom=jobs?.(data);if(custom)return custom;if(data.kind==='connection')return ready({egp:automatic||data.path?ref(data.path?.split('/').at(-1)||'connection.egp'):null,catalog});if(data.kind==='project')return ready({project:data.project,catalog});return ready({file:ref(data.program_id+'.sas'),program:catalog.programs.find(p=>p.id===data.program_id)});}
       if(url==='/api/stream-analyze')return {lines:data.code.split('\n').length,has_code:!!data.code.trim(),sections:[...data.code.matchAll(/section_start: (.+?);/g)].map(match=>match[1]),section_issues:[]};
       throw Error('Unexpected endpoint: '+url);
     },startRun:async(data,options)=>{requests.push({url:options.endpoint||'/api/submit',data:clone(data),options});if(options.overview!==false)host.navigate('overview');return {id:'graph-run-1'};},
     inspect:async id=>requests.push({url:'/inspect',id}),inspectPath:path=>requests.push({url:'/inspect-path',path}),
-    saveGraphFile:async(graph,{portable,current})=>{if(failure)throw Error(failure);const value=portable?await host.request('/api/task-graph-export',{graph}):graph;if(!current())return null;saves.push(clone(value));return {name:graph.name+'.graph.json',download:false};},
-    navigate:page=>{w.document.body.classList.toggle('graph-page',page==='graph');$('page-overview').hidden=page!=='overview';$('page-graph').hidden=page!=='graph';},badge:()=>'',timer:()=>'',refresh:async()=>{},expectedText:()=>''};
+    saveGraphFile:async(graph,{current})=>{const value=await host.request('/api/task-graph-file',{graph});if(!current())return null;saves.push(clone(value));return {name:graph.name+'.graph.json',download:false};},
+    navigate:page=>{w.document.body.classList.toggle('graph-page',page==='graph');$('page-overview').hidden=page!=='overview';$('page-graph').hidden=page!=='graph';},badge:(status,label)=>label||status,timer:task=>task.elapsed==null?'':task.elapsed+'s',refresh:async()=>{},expectedText:()=>''};
   w.PySASGraphHost=host;
   for(const filename of ['stream.js','source-cards.js','graph-layout.js','graph.js'])w.eval(fs.readFileSync(path.join(root,'ui',filename),'utf8'));
   $('page-overview').hidden=true;$('page-graph').hidden=false;w.document.body.classList.add('graph-page');w.PySASGraph.update(snapshot,'graph');
@@ -101,7 +103,7 @@ test('background extraction survives selecting another task and cannot resurrect
   nodes()[0].querySelector('[data-edit-task]').click();rows()[0].querySelector('[data-source-action="program-remove"]').click();box=rows()[0].querySelector('[data-egp-program="A"]');box.checked=true;box.dispatchEvent(new w.Event('change',{bubbles:true}));await pause(10);$('graph-remove-node').click();finish();await pause(20);assert.equal((await save()).nodes.length,1);
 });
 test('portable import restores viewport, source choices, setup and links; export offers file Copy',async t=>{
-  const {$,start,upload,setImported,ref,save,saves,requests}=harness(t);await start();const g=graph([node('A',-80,95),node('B',400,130)],[{from:'A',to:'B'}],[node('Setup')]);g.viewport={x:-120,y:210,zoom:.75};g.egp=ref('connection.egp');g.nodes[0].rows[0].file=ref('source.sas');g.nodes[0].rows[0].mode='lines';g.nodes[0].rows[0].row_end=7;g.nodes[1].export_tables=true;setImported(g);await upload($('graph-import'),'graph.json');await settle(()=>$('graph-nodes').children.length===2);const saved=await save();assert.deepEqual(saved.viewport,g.viewport);assert.deepEqual(saved.edges,g.edges);assert.equal(saved.nodes[0].rows[0].row_end,7);assert.equal(saved.nodes[1].export_tables,true);$('graph-export').click();await settle(()=>saves.at(-1)?.assets);assert.equal(requests.filter(r=>r.url==='/api/task-graph-export').length,1);assert.equal(requests.some(r=>r.url.startsWith('/api/task-graphs')),false);
+  const {$,start,upload,setImported,ref,save,requests}=harness(t);await start();const g=graph([node('A',-80,95),node('B',400,130)],[{from:'A',to:'B'}],[node('Setup')]);g.viewport={x:-120,y:210,zoom:.75};g.egp=ref('connection.egp');g.nodes[0].rows[0].file=ref('source.sas');g.nodes[0].rows[0].mode='lines';g.nodes[0].rows[0].row_end=7;g.nodes[1].export_tables=true;setImported(g);await upload($('graph-import'),'graph.json');await settle(()=>$('graph-nodes').children.length===2);const saved=await save();assert.deepEqual(saved.viewport,g.viewport);assert.deepEqual(saved.edges,g.edges);assert.equal(saved.nodes[0].rows[0].row_end,7);assert.equal(saved.nodes[1].export_tables,true);assert.equal(requests.filter(r=>r.url==='/api/task-graph-file').length,1);assert.equal(requests.some(r=>r.url.startsWith('/api/task-graphs')),false);
 });
 test('panning and zooming preserve the world point and are remembered in JSON',async t=>{
   const {w,$,start,add,save,pointer}=harness(t);await start();add();$('graph-close-drawer').click();const initial=(await save()).viewport;pointer('pointerdown',$('graph-canvas'),500,350);pointer('pointermove',$('graph-canvas'),540,390);pointer('pointerup',$('graph-canvas'),540,390);$('graph-canvas').dispatchEvent(new w.MouseEvent('click',{bubbles:true}));let current=await save();assert.equal(current.viewport.x,initial.x+40);assert.equal(current.viewport.y,initial.y+40);const before=current.viewport;const wheel=new w.WheelEvent('wheel',{bubbles:true,cancelable:true,ctrlKey:true,deltaY:-50,clientX:400,clientY:300});$('graph-canvas').dispatchEvent(wheel);current=await save();assert.ok(current.viewport.zoom>before.zoom);assert.ok(Math.abs((400-before.x)/before.zoom-(400-current.viewport.x)/current.viewport.zoom)<.0001);
@@ -118,9 +120,9 @@ test('selecting a different canvas task switches the editing drawer to that task
 test('pending restore protects edits made during upload and source errors stay local',async t=>{
   const {$,start,add,input,upload,setXHR,save,setFailure}=harness(t);await start();add('Current');let finish;setXHR((url,file,done)=>{finish=()=>done({graph:graph([node('Imported')])});});await upload($('graph-import'),'graph.json');input('graph-task-name','Latest name');finish();await settle(()=>$('graph-use-import').hidden===false);assert.equal((await save()).nodes[0].name,'Latest name');$('graph-use-import').click();assert.equal((await save()).nodes[0].name,'Imported');setFailure('Cannot save this folder');$('graph-save').click();await settle(()=>$('graph-file-status').textContent.includes('Cannot save'));assert.equal($('error').textContent,'');
 });
-test('late portable export cannot attach an old plan to a new graph',async t=>{
+test('late save cannot attach an old plan to a new graph',async t=>{
   const {$,start,add,setDefer,saves}=harness(t);await start();add('Old task');let finish;
-  setDefer('/api/task-graph-export',()=>new Promise(resolve=>{finish=()=>resolve({path:'old-plan.graph.json'});}));$('graph-export').click();await settle(()=>finish);
+  setDefer('/api/task-graph-file',data=>new Promise(resolve=>{finish=()=>resolve(data.graph);}));$('graph-save').click();await settle(()=>finish);
   $('graph-new').click();await settle(()=>$('graph-save').disabled===false);assert.equal($('graph-nodes').children.length,0);finish();await pause(20);assert.equal(saves.length,0);assert.equal($('graph-file-status').textContent,'');
 });
 test('untrusted names are escaped and polling never takes the inline editor focus',async t=>{
@@ -449,4 +451,38 @@ test('Inspect opens the exact card folder and Continue targets a failed graph wh
   nodes()[0].querySelector('[data-inspect-card]').click();
   assert.equal(requests.at(-1).path,continued);
   assert.equal($('page-graph').hidden,false);
+});
+
+test('reopening a graph shows its live card and saved success with elapsed time and date',async t=>{
+  const {w,$,snapshot,start,ref,nodes,upload,setImported,setDefer,requests}=harness(t);
+  await start();
+  snapshot.now=1700000000;snapshot.windows=true;
+  const monthly=graph([node('Report')]);monthly.name='Monthly';monthly.egp=ref('connection.egp');
+  const previous={status:'SUCCESS',elapsed:87,finished:snapshot.now-10800,path:'tasks/schedules/saved/tasks/task_Report',match:'card'};
+  setDefer('/api/task-graph-history',()=>({cards:[{path:['Report'],success:previous,latest:previous}]}));
+  snapshot.commands=[{id:'live',action:'task-graph',graph_id:monthly.id,status:'RUNNING',started:snapshot.now-2,tasks:{Report:{status:'RUNNING',path:'tasks/schedules/live/tasks/task_Report'}}}];
+  setImported(monthly);await upload($('graph-import'),'monthly.graph.json');
+  const status=()=>nodes()[0]?.querySelector('.taskgraph-node-status');
+  await settle(()=>status()?.querySelector('time'));
+  assert.match(status().textContent,/RUNNING.*Last success 87s 3 hours ago/);
+  const timestamp=status().querySelector('time').dateTime;
+  assert.equal(timestamp,new Date(previous.finished*1000).toISOString());
+  setImported({...graph([node('Different')]),id:'other',name:'Other'});await upload($('graph-import'),'other.graph.json');
+  assert.equal($('graph-title').textContent,'Other');assert.doesNotMatch(status().textContent,/RUNNING|Last success/);
+  setImported(monthly);await upload($('graph-import'),'monthly.graph.json');
+  assert.match(status().textContent,/RUNNING.*Last success 87s 3 hours ago/);
+  snapshot.commands=[];w.PySASGraph.update(snapshot,'graph');
+  assert.match(status().textContent,/Last success 87s 3 hours ago/);
+  nodes()[0].querySelector('[data-inspect-card]').click();assert.equal(requests.at(-1).path,previous.path);
+});
+
+test('Windows Browse links the original SAS path and leaves the upload input unused',async t=>{
+  const {$,start,add,rows,save,snapshot,requests,uploads}=harness(t);
+  await start();snapshot.windows=true;add('SAS source');
+  rows()[0].querySelector('[data-source-action="browse"]').click();
+  await settle(()=>rows()[0].textContent.includes('linked.sas'));
+  const saved=await save();
+  assert.equal(saved.nodes[0].rows[0].file.origin_path,'C:/code/linked.sas');
+  assert.deepEqual(requests.find(r=>r.url==='/api/task-graph-browse').data,{suffix:'.sas'});
+  assert.deepEqual(uploads,[]);
 });

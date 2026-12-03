@@ -8,6 +8,7 @@ import time
 import unittest
 
 import test_task_graph_execution as fixtures
+from test_task_graph import legacy_portable
 import ui_task_graph as graph
 import ui_stream
 
@@ -95,7 +96,7 @@ class NestedGraphTests(unittest.TestCase):
     def test_portable_nested_sources_round_trip_and_validate_every_level(self):
         source=self.root/'nested.sas';source.write_text('%put nested_file;',encoding='utf-8');value=copy.deepcopy(self.value)
         group=self.group('G');group['graph']['nodes'][0]['rows']=[dict(id='file',file=ui_stream.describe(self.app,source))];value['nodes']=[group];value['edges']=[]
-        raw=graph.export(self.app,value);source.unlink();restored=graph.import_document(self.app,raw)
+        raw=legacy_portable(self.app,value);source.unlink();restored=graph.import_document(self.app,raw)
         self.assertEqual(restored['nodes'][0]['kind'],'graph');ref=restored['nodes'][0]['graph']['nodes'][0]['rows'][0]['file'];self.assertNotIn('origin_path',ref)
         self.assertEqual(ui_stream.read_asset(self.app,ref,'.sas'),b'%put nested_file;');self.assertEqual(self.run_graph(graph.prepare(self.app,restored)[0],lambda p,s,d,**o:self.output(d))[0],0)
         invalid=copy.deepcopy(value);invalid['nodes'][0]['graph']['edges']=[{'from':'A','to':'B'},{'from':'B','to':'A'}]
@@ -163,6 +164,31 @@ class NestedGraphTests(unittest.TestCase):
                 detail=self.app.details(self.app.relative(summary.parent));self.assertEqual(detail['status'],'SUCCESS')
             return self.output(destination)
         self.assertEqual(self.run_graph(folder,runner)[0],0)
+
+    def test_graph_history_recovers_saved_results_and_keeps_success_after_failure(self):
+        from unittest.mock import patch
+
+        value=copy.deepcopy(self.value);value['nodes']=[self.group('G',[fixtures.task('Leaf')])];value['edges']=[]
+        original,_,_=graph.prepare(self.app,value)
+        self.assertEqual(self.run_graph(original,lambda p,s,d,**o:self.output(d))[0],0)
+        failed,_,_=graph.prepare(self.app,value)
+        self.assertEqual(self.run_graph(failed,lambda p,s,d,**o:self.output(d,'SAS_ERROR','ERROR: fixture'))[0],1)
+        for folder,began in ((original,100),(failed,200)):
+            result=self.result(folder)
+            for record in result['tasks']: record.update(started=began,elapsed=25)
+            (folder/'graph-result.json').write_text(json.dumps(result),encoding='utf-8')
+        # These run folders can also be present after copying Tasks to another installation.
+        self.assertFalse(self.app.commands)
+        queries=[dict(path=['G','Leaf'],name='Leaf',kind='task'),dict(path=['new'],name='leaf',kind='task'),dict(path=['G'],name='G',kind='graph'),dict(path=['other'],name='G',kind='task')]
+        with patch.object(self.app,'cached_listing',side_effect=lambda name,load,ttl:load()):
+            results=graph.card_history(self.app,dict(graph_id=value['id'],cards=queries))
+        cards={tuple(card['path']):card for card in results['cards']}
+        leaf=cards['G','Leaf'];self.assertEqual(leaf['latest']['status'],'SAS_ERROR')
+        self.assertEqual(leaf['success']['status'],'SUCCESS');self.assertEqual(leaf['success']['match'],'card')
+        self.assertEqual(leaf['success']['elapsed'],25);self.assertEqual(leaf['success']['finished'],125)
+        self.assertTrue(self.app.resolve(leaf['success']['path']).is_dir())
+        self.assertEqual(cards['new',]['success']['match'],'name');self.assertIsNone(cards['new',]['latest'])
+        self.assertEqual(cards['G',]['latest']['status'],'FAILED');self.assertNotIn(('other',),cards)
 
     def test_continue_failed_card_retains_successes_and_inspects_nested_artifacts(self):
         import os

@@ -1,9 +1,9 @@
-# PySAS Workbench 0.4.0-preview.45
+# PySAS Workbench 0.4.0-preview.46
 
-Download **PySAS-Workbench-Python-0.4.0-preview.45.zip**, extract it completely and open **START_PYSAS.bat**. SAS execution uses your configured Windows Enterprise Guide and Python 3.10 or later.
+Download **PySAS-Workbench-Python-0.4.0-preview.46.zip**, extract it completely and open **START_PYSAS.bat**. SAS execution uses your Windows Enterprise Guide setup and Python 3.10 or later.
 
-- **File → Open JSON…** and **Save JSON…** work with graph files on disk. **Save portable copy…** embeds the SAS and EGP files. Existing JSON files in `settings/graphs` still open from disk. Runs keep a graph snapshot next to their logs.
-- **Inspect** on a task or nested graph card opens that card’s own results, including Copy file, Open folder and its child inspectors.
-- **Continue graph** carries forward successful tasks and their outputs, retries unfinished work in dependency order, and adds the earlier elapsed time. It can continue a failed nested branch while an independent branch is running. Each continuation has a consolidated log and a link to the previous attempt. Unfinished cards reread available linked SAS files. A branch’s completed summary appears after its consolidated log is ready.
+- Graph JSON stores SAS and EGP paths and source selections. Code entered in **Write code** stays in the file. Open, Refresh sources and Run reread the linked inputs.
+- On Windows, **Browse** links the original source. For a graph that used uploaded copies, choose **Change…** to link the originals.
+- Reopening a graph restores its active card statuses and saved results. **Last success** shows the duration and relative completion time, with the exact date in the tooltip. History prefers the original card and can match older results by task name.
 
-[Graph guide](https://github.com/daniel-vital-de-alcantara/pysas-toolkit/blob/v0.4.0-preview.45/docs/graph-runner.md)
+[Graph guide](https://github.com/daniel-vital-de-alcantara/pysas-toolkit/blob/v0.4.0-preview.46/docs/graph-runner.md)

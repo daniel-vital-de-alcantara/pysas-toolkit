@@ -8,6 +8,7 @@ from pathlib import Path
 import uuid
 import subprocess
 import sys
+from threading import Lock
 
 
 def app_id(workspace):
@@ -33,6 +34,47 @@ class ValueUnion(C.Union):
 
 class PropVariant(C.Structure):
     _fields_ = [('vt', C.c_ushort), ('reserved', C.c_ushort * 3), ('value', ValueUnion)]
+
+
+class OpenFileName(C.Structure):
+    _fields_ = [
+        ('lStructSize', W.DWORD), ('hwndOwner', W.HWND), ('hInstance', W.HINSTANCE),
+        ('lpstrFilter', W.LPCWSTR), ('lpstrCustomFilter', W.LPWSTR), ('nMaxCustFilter', W.DWORD),
+        ('nFilterIndex', W.DWORD), ('lpstrFile', C.POINTER(C.c_wchar)), ('nMaxFile', W.DWORD),
+        ('lpstrFileTitle', W.LPWSTR), ('nMaxFileTitle', W.DWORD), ('lpstrInitialDir', W.LPCWSTR),
+        ('lpstrTitle', W.LPCWSTR), ('Flags', W.DWORD), ('nFileOffset', W.WORD), ('nFileExtension', W.WORD),
+        ('lpstrDefExt', W.LPCWSTR), ('lCustData', W.LPARAM), ('lpfnHook', C.c_void_p),
+        ('lpTemplateName', W.LPCWSTR), ('pvReserved', C.c_void_p), ('dwReserved', W.DWORD), ('FlagsEx', W.DWORD),
+    ]
+
+
+_file_dialog = Lock()
+
+
+def browse_source(suffix, initial_folder):
+    """Return the path chosen on this PC so Graph can reread the original file."""
+    labels = {'.sas': 'SAS programs', '.egp': 'Enterprise Guide projects'}
+    if suffix not in labels: raise ValueError('Choose a SAS or EGP source.')
+    if not _file_dialog.acquire(blocking=False): raise ValueError('Finish choosing the open file first.')
+    try:
+        dialogs = C.WinDLL('comdlg32')
+        dialogs.GetOpenFileNameW.argtypes = [C.POINTER(OpenFileName)]
+        dialogs.GetOpenFileNameW.restype = W.BOOL
+        dialogs.CommDlgExtendedError.restype = W.DWORD
+        foreground = C.WinDLL('user32').GetForegroundWindow
+        foreground.restype = W.HWND
+        path = C.create_unicode_buffer(32768)
+        filters = C.create_unicode_buffer(f'{labels[suffix]}\0*{suffix}\0\0')
+        dialog = OpenFileName(lStructSize=C.sizeof(OpenFileName), hwndOwner=foreground(),
+            lpstrFile=path, nMaxFile=len(path), lpstrFilter=C.cast(filters, W.LPCWSTR), nFilterIndex=1,
+            lpstrInitialDir=str(initial_folder), lpstrTitle='Link an original source to PySAS',
+            Flags=0x80000 | 0x1000 | 0x800 | 0x8 | 0x4)  # Explorer, existing file/path, keep cwd, hide Read Only
+        if dialogs.GetOpenFileNameW(C.byref(dialog)): return path.value
+        error = dialogs.CommDlgExtendedError()
+        if error: raise OSError(f'Windows could not open the file picker ({error:#x}). Enter the local path instead.')
+        return None
+    finally:
+        _file_dialog.release()
 
 
 def window_property(hwnd, property_id, value=None):

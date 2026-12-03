@@ -166,9 +166,11 @@ test('an older inspector retains replay actions outside the recent command list'
   await w.testRun.showCommand('old');assert.ok($('inspector-execution-controls').querySelector('[data-run-again]'));assert.ok($('inspector-execution-controls').querySelector('[data-continue-schedule]'));
 });
 
-test('Graph Save writes JSON through the file picker and portable Save downloads the returned bytes',async t=>{
+test('Graph Save writes the path-only definition through the file picker or download',async t=>{
   const {w,calls,setResponse}=await harness(t);
   const graph={id:'json_file',name:'Monthly / graph'};
+  const definition={...graph,format:'pysas-task-graph-3',egp:{path:'C:/code/project.egp'}};
+  setResponse('/api/task-graph-file',definition);
   let picker,blob,closed=false;
   w.showSaveFilePicker=async options=>{
     picker=options;
@@ -179,16 +181,14 @@ test('Graph Save writes JSON through the file picker and portable Save downloads
   });
   const saved=await w.PySASGraphHost.saveGraphFile(graph);
   assert.equal(picker.suggestedName,'Monthly _ graph.graph.json');
-  assert.equal(saved.name,'my-graph.json');assert.equal(closed,true);assert.deepEqual(await read(blob),graph);
-  assert.equal(calls.some(c=>c.url.startsWith('/api/task-graph')),false);
+  assert.equal(saved.name,'my-graph.json');assert.equal(closed,true);assert.deepEqual(await read(blob),definition);
+  assert.deepEqual(calls.find(c=>c.url==='/api/task-graph-file').data,{graph});
   delete w.showSaveFilePicker;
-  const portable={...graph,assets:{digest:'sample'}};
-  setResponse('/api/task-graph-export',portable);
   let download;
   w.URL.createObjectURL=value=>{blob=value;return 'blob:https://localhost/example';};
   w.HTMLAnchorElement.prototype.click=function(){download=this.download;};
-  await w.PySASGraphHost.saveGraphFile(graph,{portable:true});
-  assert.equal(download,'Monthly _ graph.portable.graph.json');assert.deepEqual(await read(blob),portable);
+  await w.PySASGraphHost.saveGraphFile(graph);
+  assert.equal(download,'Monthly _ graph.graph.json');assert.deepEqual(await read(blob),definition);
 });
 
 

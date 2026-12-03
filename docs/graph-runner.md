@@ -7,12 +7,12 @@ The Graph tab keeps its canvas design. **0.4.0-preview.42** adds graph cards: a 
 Open **Graph** (Alt, G). The canvas fills the window beside the left navigation. Floating controls leave the workspace visible; a details drawer opens only when you edit a task or graph settings. The layout follows the canvas-first approach of Control Tree while retaining PySAS's blue accent and existing app shell.
 
 - **＋ Task** creates a node and opens its definition. Give it a name, then add one or more source cards. A task is an ordered mini-stream, not a separate node for every source selection.
-- A source card can browse/upload a **SAS file**, link a known local file path, **Write code** directly, or select ordered **EGP programs** by process flow. Whole files, inclusive line ranges and multiple named sections use the same choices and marker syntax as Run stream. Library files, inline macro variables and target code can share a task.
+- A source card can link a **SAS file**, **Write code** directly, or select ordered **EGP programs** by process flow. On Windows, Browse links the file you select. You can also enter a local SAS path. Whole files, inclusive line ranges and multiple named sections use the same choices and marker syntax as Run stream.
 - File/EGP reads and inline section analysis show local loading indicators. Other task definitions stay editable while work completes, including after you select a different node. Defined/incomplete indicators identify missing inputs. Incomplete drafts can still be saved.
 - Drag a node to position it. Click another task while the drawer is open to switch its definition. **Edit task** or Enter opens the drawer; Close returns to the canvas. Duplicate retains source choices with fresh IDs; Delete also removes that task's arrows. Undo can restore deleted cards.
 - Use **＋ Shared setup** for special cards in the strip above the task area. Their sources are prepended before **every task**, in strip order, inside that task's submission. They are definitions, not independent jobs, and never have dependency arrows. Drag them to reorder or use Move earlier/later in their drawer. The strip can collapse when you need more room.
 
-Within a task or shared setup card, **Add file or code** stays below the last source. Use source grips or up/down buttons to order files; selected EGP program subrows have their own ordering controls. External EGP code is identified without fetching its original path; browse that SAS file instead. Existing source encodings are preserved in the snapshots and JSON. **Refresh source / sections** rereads a file and revalidates scopes with the Run stream scanner. Restored references without metadata are read before becoming Defined. **File → Refresh sources** updates all active sources. Uploaded files are copies; a linked local path follows edits on the next refresh/run. Inactive card drafts remain available in templates but cannot block execution of the active source type.
+Within a task or shared setup card, **Add file or code** stays below the last source. Use the grips or up/down buttons to order files and selected EGP programs. Link the original SAS file for an externally linked EGP program. **Open JSON**, **File → Refresh sources**, and Run reread linked files, including named sections and embedded programs in linked EGPs. Existing uploaded copies can be linked to their original files by choosing **Change…**. If a linked path is unavailable, the graph opens with that source marked for attention.
 
 ## Graphs inside graph cards
 
@@ -75,6 +75,8 @@ Each task has a separate SAS session. Arrows order execution; they do not transf
 
 The parent folder is `Tasks/schedules/<timestamp>__graph_<id>/`, with a frozen `task-graph.json`, the execution plan, and a consolidated `run.log`. Nested graph folders contain their child folders and a branch log. A partial run also saves the full linked definition in `graph-definition.json`. Each source task folder contains its submitted SAS source, input snapshots, portable `stream.json`, logs, results and timings. Click **Inspect** on a card to open its folder, copy a log file or browse its outputs. A graph card’s inspector lists its immediate children, each with an Inspect action.
 
+Cards show live status for their graph ID and card path. **Last success** uses the saved task folders, including results outside the recent runs list. It shows elapsed time and a relative date. Hover over the date for the exact timestamp. History prefers the same card and can fall back to a successful task with the same name. The tooltip identifies a name match. A new run can show Running or Failed alongside the prior success.
+
 **Continue graph** is available in the inspector of a failed or stopped graph and in a failed graph card’s right-click menu. It saves a new attempt for that scope, preserves successful child outputs and elapsed time, and retries unfinished children in dependency order. Independent branches can keep running in the original orchestration. The new attempt includes a consolidated log and a link to inspect the previous attempt. Work blocked in the original outer run can be selected and launched from the canvas after the branch recovers.
 
 Continue uses the saved dependencies, inline code, EGP and shared WORK choices. It refreshes reachable linked SAS files for unfinished cards. Each card’s `stream.json` records its actual submission. **Run again** submits every task from the saved scope.
@@ -83,17 +85,16 @@ Continue uses the saved dependencies, inline code, EGP and shared WORK choices. 
 
 Select two or more task cards with Shift/Ctrl-click, or Ctrl + A to select all. Open **Home → Arrange → Align**. Align left/right/top/bottom, center horizontally/vertically, or distribute three or more tasks horizontally/vertically. Only selected positions change; source definitions and dependencies stay intact. Each operation and group drag can be undone once. Dependency curves follow their endpoints; they are not routed around other cards.
 
-## Save and portable JSON
+## Save and open graph files
 
 Open **File** beside the graph name:
 
-- **Save JSON…** writes a `.graph.json` file with the layout, dependencies, inline code and linked file references. Choose a location in the file picker, or find the file in your downloads when the browser uses its download flow.
-- **Save portable copy…** also embeds the SAS and EGP files by checksum so the graph can travel to another installation.
-- **Open JSON…** validates the file before replacing the draft and preserves its graph ID so prior run results still appear on the cards. If you edit while a file opens, **Use opened graph** lets you apply it explicitly. Previous Workbench graph files in `settings/graphs` can be opened through this menu.
+- **Save JSON…** writes a `.graph.json` file with the layout, dependencies, source paths, and line or section selections. **Write code** is the source type that saves SAS code in the graph JSON.
+- **Open JSON…** rereads the referenced sources and preserves the graph ID. If you edit while a file opens, **Use opened graph** lets you apply it explicitly. Earlier linked and portable JSON files still open, including files in `settings/graphs`.
 
-**JSON guide for AI** downloads the [authoring manual](graph-json-manual.md), also linked in Settings → Defaults. An AI can generate `pysas-task-graph-authoring-2` with local file paths or inline code. Opening it binds those paths and scans sections locally. Current Workbench files use `pysas-task-graph-2`. Flat version 1 files open and upgrade when saved. Earlier `pysas-graph-1` files can be opened as new task-plan drafts. Review converted cards and browse for missing sources before running.
+**JSON guide for AI** downloads the [authoring manual](graph-json-manual.md), also linked in Settings → Defaults. Use `pysas-task-graph-authoring-2` for a hand-written plan with local paths or inline code. Workbench saves `pysas-task-graph-3`. Earlier graph files open and upgrade when saved. Review converted cards and browse for missing sources before running.
 
-JSON may contain private SAS source and EGP connection information, just like the input files. Exporting source snapshots makes the graph portable; it does not include external SAS server datasets or a running shared-WORK session.
+When moving to another PC, take the graph JSON and the SAS and EGP files it references. Re-link paths that changed. Run folders retain the exact inputs used for each submission.
 
 Full saved-data backups include run snapshots and uploaded source files. Keep separately saved graph JSON files with your project files when moving between PCs. Existing Tasks and Settings folders remain configurable across installations.
 

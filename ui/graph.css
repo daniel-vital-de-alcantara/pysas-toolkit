@@ -24,7 +24,9 @@ body.graph-page main>#notice{top:auto;bottom:78px;right:auto;max-width:min(480px
 .taskgraph-node-main>small{font:600 9px/1.3 "Segoe UI",sans-serif;letter-spacing:.11em;color:#7b94a6}
 .taskgraph-node-main>strong{font-size:15px;font-weight:650;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .taskgraph-source-summary{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px;color:#607c8e}
-.taskgraph-node-status{font-size:10px;font-weight:600;color:#a27530;margin-top:auto}.taskgraph-node-status.ready{color:#2f805d}
+.taskgraph-node-status{display:grid;gap:3px;max-width:100%;font-size:10px;font-weight:600;color:#a27530;margin-top:auto}.taskgraph-node-status.ready{color:#2f805d}
+.taskgraph-card-result{display:flex;align-items:center;gap:5px;line-height:1.15;white-space:nowrap}
+.taskgraph-card-result time{color:#536f81;text-overflow:ellipsis;overflow:hidden}
 .taskgraph-node-footer{display:flex;align-items:center;justify-content:space-between;gap:8px;height:35px;padding:0 14px;border-top:1px solid #e5edf2;background:#f8fbfd;border-radius:0 0 9px 9px;font-size:10px;color:#718797}
 .taskgraph-node-footer>span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .taskgraph-node-footer button{background:none;border:0;color:var(--accent);padding:5px 0;font-size:10px;font-weight:600}

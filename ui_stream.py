@@ -15,6 +15,7 @@ import re
 import statistics
 import uuid
 import time
+import zipfile
 
 from engine import _decode
 from pysas import select_graph_text, shared_work_settings
@@ -35,15 +36,15 @@ def label(value, default="", limit=120):
     return value.strip() or default
 
 
-def file_ref(value, suffix):
+def file_ref(value, suffix, *, allow_paths=False):
     if value is None: return None
-    if not isinstance(value, dict) or not isinstance(value.get("path"), str) or not value["path"]:
+    if not isinstance(value, dict) or not isinstance(value.get("path"), str) or not 0 < len(value["path"]) <= 4096 or '\x00' in value["path"]:
         raise ValueError("Invalid stream file reference.")
-    name = label(value.get("name", ""), Path(value["path"]).name, 200)
+    name = label(value.get("name", ""), value["path"].replace('\\', '/').rsplit('/', 1)[-1], 200)
     if Path(name).name != name or re.search(r'[\\<>:"|?*]', name) or Path(name).suffix.lower() != suffix:
         raise ValueError("Choose a " + suffix + " file.")
     digest = value.get("sha256", "")
-    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+    if not isinstance(digest, str) or (not (allow_paths and digest == '') and not re.fullmatch(r"[0-9a-f]{64}", digest)):
         raise ValueError("Stream source is missing its checksum. Choose the file again.")
     result = dict(path=value["path"], name=name, sha256=digest)
     origin = value.get('origin_path')
@@ -75,14 +76,16 @@ def selection(value, *, legacy=False):
     return dict(mode=mode, section=section, sections=sections, **bounds)
 
 
-def validate(value):
+def validate(value, *, allow_paths=False):
     if not isinstance(value, dict) or value.get("format") not in {FORMAT, LEGACY_FORMAT}:
         raise ValueError("Choose a Run stream JSON exported by PySAS.")
     legacy = value["format"] == LEGACY_FORMAT
     rows = value.get("rows")
     if not isinstance(rows, list) or len(rows) > 1000: raise ValueError("A stream can contain up to 1,000 cards.")
+    def reference(ref, suffix): return file_ref(ref, suffix, allow_paths=allow_paths)
+
     result = dict(format=FORMAT, name=label(value.get("name", ""), "Untitled stream"),
-                  egp=file_ref(value.get("egp"), ".egp"), server_program=label(value.get("server_program", "")), rows=[],
+                  egp=reference(value.get("egp"), ".egp"), server_program=label(value.get("server_program", "")), rows=[],
                   shared_work=shared_work_settings(value.get("shared_work", {})))
     result['connection_mode'] = value.get('connection_mode', 'chosen' if legacy else 'auto')
     if result['connection_mode'] not in {'auto', 'chosen'}: raise ValueError('Choose automatic or explicit connection selection.')
@@ -104,7 +107,7 @@ def validate(value):
             raise ValueError("Each inline editor can contain up to 1 MB of SAS code.")
         if kind == "inline": inline_bytes += len(code.encode("utf-8"))
         item = dict(id=identifier(row.get("id")), source_kind=kind, name=label(row.get("name", ""), "Inline code"),
-                    file=file_ref(row.get("file"), ".sas"), code=code, project=file_ref(row.get("project"), ".egp"),
+                    file=reference(row.get("file"), ".sas"), code=code, project=reference(row.get("project"), ".egp"),
                     programs=[], **selection(row, legacy=legacy))
         programs = row.get("programs", [])
         if not isinstance(programs, list) or len(programs) > 1000: raise ValueError("Choose up to 1,000 EGP programs.")
@@ -113,7 +116,7 @@ def validate(value):
                 raise ValueError("Invalid EGP program selection.")
             item["programs"].append(dict(id=identifier(program.get("id")), program_id=program["program_id"],
                 name=label(program.get("name", ""), "EGP program", 200), flow=label(program.get("flow", ""), "Unassigned", 200),
-                file=file_ref(program.get("file"), ".sas"), **selection(program, legacy=legacy)))
+                file=reference(program.get("file"), ".sas"), **selection(program, legacy=legacy)))
         units += len(programs) if kind == "egp" else 1
         result["rows"].append(item)
     if units > 1000: raise ValueError("A stream can submit up to 1,000 files/programs in total.")
@@ -168,22 +171,26 @@ def describe(app, path, name=None):
     return result
 
 
-def refresh_document(app, value):
+def refresh_document(app, value, *, allow_paths=False, editing=False):
     """Refresh known paths, retaining scope/order; uploads remain explicit copies."""
-    document = validate(value)
-    shared = app.shared_work()
-    document['shared_work'] = dict(shared, enabled=document['shared_work']['enabled'])
+    document = validate(value, allow_paths=allow_paths)
+    if not editing:
+        document['shared_work'] = dict(app.shared_work(), enabled=document['shared_work']['enabled'])
     linked, snapshots, changed_projects = {}, {}, set()
-    for ref, suffix in asset_refs(document):
-        if not ref: continue
-        previous_hash = ref['sha256']
+    def refresh_file(ref, suffix):
         origin = ref.get('origin_path')
         if not origin:
             path = app.input_path(ref['path'])
             if not path.is_relative_to(app.tasks) and not path.is_relative_to(app.storage): origin = str(path)
-        if origin:
-            if origin not in linked: linked[origin] = describe(app, origin)
-            name = ref['name']; ref.update(linked[origin], origin_path=origin, name=name)
+        if origin or allow_paths:
+            path = origin or ref['path']
+            key = path, suffix
+            if key not in linked:
+                description = describe(app, path)
+                if Path(description['name']).suffix.lower() != suffix: raise ValueError('Choose a '+suffix+' file.')
+                linked[key] = description
+            ref.update(linked[key], name=ref['name'])
+            if origin: ref['origin_path'] = origin
         else:
             key = (ref['path'], ref['sha256'])
             if key not in snapshots:
@@ -191,26 +198,53 @@ def refresh_document(app, value):
                 snapshots[key] = dict(checked_at=time.time(), modified=app.input_path(ref['path']).stat().st_mtime)
                 if suffix == '.sas': snapshots[key].update(scan_source(_decode(raw)))
             ref.update(snapshots[key])
+    for ref, suffix in asset_refs(document):
+        previous_hash = ref['sha256']
+        try:
+            refresh_file(ref, suffix)
+        except (OSError, ValueError) as exc:
+            if not editing: raise
+            ref['source_error'] = str(exc)
         if suffix == '.egp' and previous_hash != ref['sha256']: changed_projects.add(ref['path'])
     for row in document['rows']:
         if row['source_kind'] == 'inline': row['analysis'] = scan_source(row['code'])
-        if row['source_kind'] != 'egp' or not row['project']: continue
+        project = row['project']
+        if row['source_kind'] != 'egp' or not project or project.get('source_error'): continue
         import egp_extract
         import io
-        if row['project']['path'] not in changed_projects and all(p['file'] for p in row['programs']): continue
-        raw_project = read_asset(app, row['project'], '.egp')
+        if project['path'] not in changed_projects and all(p['file'] for p in row['programs']): continue
+        try:
+            raw_project = read_asset(app, project, '.egp')
+        except (OSError, ValueError) as exc:
+            if not editing: raise
+            project['source_error'] = str(exc)
+            continue
         for program in row['programs']:
-            _, raw = egp_extract.read_program(io.BytesIO(raw_project), program['program_id'], limit=SOURCE_LIMIT)
+            try:
+                entry, raw = egp_extract.read_program(io.BytesIO(raw_project), program['program_id'], limit=SOURCE_LIMIT)
+            except (OSError, ValueError, zipfile.BadZipFile) as exc:
+                if not editing: raise
+                program.update(file=None, source_error=str(exc))
+                continue
             digest = hashlib.sha256(raw).hexdigest()
             if program['file'] and program['file']['sha256'] == digest: continue
+            name = egp_extract.egp_component(entry['name'], limit=175)
+            if not name.lower().endswith('.sas'): name += '.sas'
             with app.upload_lock:
                 with app.lock:
                     if app.storage_busy: raise ValueError('Wait for the saved-data operation to finish.')
                     app.uploading = True
                 try:
                     folder = app.tasks/'stream-sources'; folder.mkdir(exist_ok=True)
-                    target = folder/(uuid.uuid4().hex+'.sas'); target.write_bytes(raw)
-                    program['file'] = describe(app, target, program['file']['name'] if program['file'] else egp_extract.egp_component(program['name'],limit=175)+'.sas')
+                    target = folder/('egp-'+digest+'.sas')
+                    if target.is_symlink() or not target.is_file() or target.read_bytes() != raw:
+                        temporary = folder/('.egp-'+uuid.uuid4().hex+'.tmp')
+                        try:
+                            temporary.write_bytes(raw)
+                            temporary.replace(target)
+                        finally: temporary.unlink(missing_ok=True)
+                    program['file'] = describe(app, target, name)
+                    program.update(name=entry['name'], flow=entry['flow'])
                 finally: app.uploading = False
     return document
 

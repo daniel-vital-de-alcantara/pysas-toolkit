@@ -50,13 +50,22 @@
   function clean(model){const next=clone(model),ref=value=>value?{path:value.path,name:value.name,sha256:value.sha256,...(value.origin_path?{origin_path:value.origin_path}:{})}:null;for(const {graph} of levels(next)){graph.format=FORMAT;graph.egp=ref(graph.egp);for(const n of [...graph.setup,...graph.nodes])for(const r of n.rows){delete r.analysis;delete r.local_path;r.file=ref(r.file);r.project=ref(r.project);for(const p of r.programs)p.file=ref(p.file);}}return next;}
   function edgePath(a,b,nodes=[],lane=0){return geometry.route(a,b,nodes,lane).path;}
   function fitView(nodes,width,height){if(!nodes.length)return {x:50,y:210,zoom:1};const left=Math.min(...nodes.map(n=>n.x)),top=Math.min(...nodes.map(n=>n.y)),right=Math.max(...nodes.map(n=>n.x+WIDTH)),bottom=Math.max(...nodes.map(n=>n.y+HEIGHT)),zoom=Math.max(.25,Math.min(1.2,(width-80)/(right-left),(height-90)/(bottom-top)));return {x:(width-(right-left)*zoom)/2-left*zoom,y:200+(height-(bottom-top)*zoom)/2-top*zoom,zoom};}
+  const relativeTime=new Intl.RelativeTimeFormat(undefined,{numeric:'auto'});
+  function runAge(finished,now){
+    const elapsed=Math.max(0,now-finished);
+    for(const [unit,seconds] of [['year',31536000],['month',2592000],['day',86400],['hour',3600],['minute',60]]){
+      if(elapsed>=seconds)return relativeTime.format(-Math.floor(elapsed/seconds),unit);
+    }
+    return 'Just now';
+  }
   class History{constructor(){this.before=[];this.after=[];}push(model){this.before.push(clone(model));while(this.before.length>30||this.before.length>1&&JSON.stringify(this.before).length>24*1024*1024)this.before.shift();this.after=[];}undo(model){if(!this.before.length)return model;this.after.push(clone(model));return this.before.pop();}redo(model){if(!this.after.length)return model;this.before.push(clone(model));return this.after.pop();}}
-  const helpers={FORMAT,WIDTH,HEIGHT,source,task,empty,isGraph,graphCard,levelAt,levels,effectiveAt,validate,order,link,remove,related,arrange,align,nearest,duplicate,clean,edgePath,fitView,History};
+  const helpers={FORMAT,WIDTH,HEIGHT,source,task,empty,isGraph,graphCard,levelAt,levels,effectiveAt,validate,order,link,remove,related,arrange,align,nearest,duplicate,clean,edgePath,fitView,runAge,History};
   globalThis.PySASGraph={helpers};if(typeof module!=='undefined')module.exports=helpers;
   if(typeof document==='undefined'||!document.getElementById('graph-canvas'))return;
   const $=id=>document.getElementById(id),host=()=>globalThis.PySASGraphHost,cards=()=>globalThis.PySASSourceCards;
   const history=new History(),editors=new Map();let documentRoot=empty(),trail=[],model=documentRoot,snapshot=null,selected=null,selectedEdge=null,linkFrom=null,drawer=null,dirty=false,filename='',editRevision=0,generation=0,opened=false,activePage=false;
-  let selection=new Set(),focusedNode=null,lastRun=null;
+  let selection=new Set(),focusedNode=null,lastRun=null,historyKey='';
+  const histories=new Map();
   let gesture=null,ignoreClick=false,loading=false,graphLoad=null,lastGroup='',lastEdit=0,pendingImport=null,connectionToken=0,connectionState='idle',connectionError='',setupCollapsed=false,setupDrag=null,refreshShared=false;
   const getTask=key=>[...model.setup,...model.nodes].find(n=>n.id===(key||selected));
   const isSetup=key=>model.setup.some(n=>n.id===key);
@@ -109,6 +118,32 @@
       return isGraph(node)&&node.graph.nodes.length?selectedTaskPaths(node.graph.nodes,branch):[branch];
     });
   }
+  function historyForCards(){
+    if(!activePage||!snapshot?.token||!model.nodes.length){historyKey='';return new Map();}
+    const request={graph_id:documentRoot.id,cards:model.nodes.map(node=>({path:[...trail,node.id],name:node.name,kind:isGraph(node)?'graph':'task'}))};
+    const key=historyKey=JSON.stringify(request);
+    let entry=histories.get(key);
+    if(!entry){
+      entry={cards:new Map(),next:0,waiting:false};histories.set(key,entry);
+      if(histories.size>30)histories.delete(histories.keys().next().value);
+    }
+    if(!entry.waiting&&Date.now()>=entry.next){
+      entry.waiting=true;
+      setTimeout(async()=>{
+        try{
+          if(!activePage||historyKey!==key)return;
+          const result=await host().request('/api/task-graph-history',request);
+          entry.cards=new Map((result.cards||[]).map(record=>[record.path.at(-1),record]));
+          entry.next=Date.now()+(result.loading?800:15000);
+        }catch(_){entry.next=Date.now()+15000;}
+        finally{
+          entry.waiting=false;
+          if(activePage&&historyKey===key&&!globalThis.PySASKeys?.active)updateStatus();
+        }
+      },100);
+    }
+    return entry.cards;
+  }
   function visibleRunTasks(activity){
     const visible=new Map();
     for(const command of activity){
@@ -134,8 +169,18 @@
       const live=activeRun(command)&&activeTask(task);
       const previous=visible.get(id);
       const result=(live&&task.path?task:null)||previous?.result||(task.path?task:null);
-      if(!previous||(live&&!previous.live))visible.set(id,{task,live,result});
-      else previous.result=result;
+      const timestamp=task.finished??(task.started!=null&&task.elapsed!=null?task.started+task.elapsed:command.started);
+      const success=task.status==='SUCCESS'&&task.path&&task.reused_elapsed==null&&timestamp>(previous?.success?.finished||0)?
+        {...task,finished:timestamp,match:'card'}:previous?.success;
+      if(!previous||(live&&!previous.live))visible.set(id,{task,live,result,success,timestamp});
+      else Object.assign(previous,{result,success});
+    }
+    for(const [id,past] of historyForCards()){
+      const current=visible.get(id)||{};
+      const latest=past.latest;
+      const showLatest=latest&&!current.live&&latest.finished>(current.timestamp||0);
+      const success=(!current.success||past.success?.match==='card'&&past.success.finished>current.success.finished)?past.success:current.success;
+      visible.set(id,{...current,task:showLatest?latest:current.task,result:(showLatest?latest:current.result)||success,success});
     }
     return visible;
   }
@@ -143,6 +188,12 @@
   function inspectCard(id){
     const path=visibleRunTasks(runs()).get(id)?.result?.path;
     if(path)host().inspectPath(path);
+  }
+  function successMarkup(success){
+    const date=new Date(success.finished*1000),valid=Number.isFinite(date.getTime());
+    const title=(success.match==='name'?'Matched by task name':'Last successful run')+(valid?' · '+date.toLocaleString():'');
+    const time=valid?`<time datetime="${E(date.toISOString())}">${E(runAge(success.finished,snapshot?.now??Date.now()/1000))}</time>`:'';
+    return `<span class="taskgraph-card-result" title="${E(title)}">${host().badge('SUCCESS','Last success')} ${host().timer(success)} ${time}</span>`;
   }
   function continuationCard(id,submissions=visibleRunTasks(runs())){
     const entry=submissions.get(id),task=entry?.task;
@@ -167,7 +218,7 @@
     if(!selectedTasks.length)issues.push(ids?'Select tasks to run.':'Add a task to run.');
     for(let i=0;i<=trail.length;i++)for(const n of levelAt(documentRoot,trail.slice(0,i)).setup)for(const error of taskIssues(n,trail.slice(0,i)))issues.push(n.name+': '+error);
     for(const n of selectedTasks)for(const error of taskIssues(n))issues.push(n.name+': '+error);
-    function connections(nodes,path){const context=effectiveAt(documentRoot,path);for(const n of nodes){if(isGraph(n))connections(n.graph.nodes,[...path,n.id]);else if(!context.egp)issues.push(n.name+': choose a ready connection EGP in Graph settings.');}}
+    function connections(nodes,path){const context=effectiveAt(documentRoot,path);for(const n of nodes){if(isGraph(n))connections(n.graph.nodes,[...path,n.id]);else if(!context.egp||context.egp.source_error)issues.push(n.name+': '+(context.egp?.source_error||'choose a ready connection EGP in Graph settings.'));}}
     connections(selectedTasks,trail);
     if(connectionState==='loading')issues.push('Wait for the connection EGP to finish loading.');
     const paths=selectedTaskPaths(selectedTasks,trail);
@@ -198,7 +249,9 @@
   async function refreshSources(){
     if(pending())return;const current=generation,sent=editRevision;loading=true;updateStatus();message('Reading sources and sections…',false,'graph-file-status');
     try{const result=await host().request('/api/task-graph-refresh',{graph:clean(documentRoot)});if(current!==generation)return;if(sent!==editRevision||[...editors.values()].some(e=>e.busy())){message('Sources checked. The draft changed while loading; refresh again to keep your newer edits.',false,'graph-file-status');return;}
-      before();for(const editor of editors.values())editor.destroy();editors.clear();documentRoot=validate(result.graph);model=levelAt(documentRoot,trail);changed();renderCanvas();renderSetup();if(drawer==='task'&&getTask())fillTask(getTask());message('Sources and sections refreshed. Run will check them again before freezing the submission.',false,'graph-file-status');
+      for(const editor of editors.values())editor.destroy();editors.clear();documentRoot=validate(result.graph);model=levelAt(documentRoot,trail);renderCanvas();renderSetup();if(drawer==='task'&&getTask())fillTask(getTask());
+      const missing=[...levels(documentRoot)].some(({graph})=>graph.egp?.source_error||[...graph.setup,...graph.nodes].some(n=>n.rows.some(r=>r.source_kind==='file'?r.file?.source_error:r.source_kind==='egp'&&(r.project?.source_error||r.programs.some(p=>p.source_error)))));
+      message(missing?'Some sources could not be read. Check the indicated cards and connections.':'Sources and sections refreshed.',missing,'graph-file-status');
     }catch(e){if(current===generation)message(e.message,true,'graph-file-status');}finally{if(current===generation){loading=false;updateStatus();}}
   }
   function updateStatus(){
@@ -207,7 +260,7 @@
     renderNavigation();
     $('graph-title').textContent=model.name||'Untitled graph';$('graph-save-state').textContent=dirty?'● Unsaved changes':filename||'New graph';
     $('graph-counts').textContent=`${model.nodes.length} task${model.nodes.length===1?'':'s'} · ${model.edges.length} link${model.edges.length===1?'':'s'}`;
-    $('graph-save').disabled=busy;$('graph-export').disabled=busy;$('graph-undo').disabled=!history.before.length;$('graph-redo').disabled=!history.after.length;$('graph-connect').disabled=!model.nodes.some(n=>n.id===selected);$('graph-connect').classList.toggle('is-active',!!linkFrom);
+    $('graph-save').disabled=busy;$('graph-undo').disabled=!history.before.length;$('graph-redo').disabled=!history.after.length;$('graph-connect').disabled=!model.nodes.some(n=>n.id===selected);$('graph-connect').classList.toggle('is-active',!!linkFrom);
     for(const id of ['graph-load','graph-child-restore'])$(id).disabled=!!graphLoad;
     const errors=runIssues(null,reservations),taskErrors=selected?runIssues(selected,reservations):[];
     $('graph-run').hidden=drawer==='task';$('graph-run').disabled=busy||!!errors.length;$('graph-run').title=errors[0]||'Run tasks after all their prerequisites succeed';
@@ -237,23 +290,24 @@
       const n=nodesById.get(element.dataset.graphNode);
       if(!n)continue;
       const errors=taskIssues(n),reading=editors.get(editorKey(n.id))?.busy();
-      const submitted=submittedTasks.get(n.id)?.task,state=element.querySelector('.taskgraph-node-status');
+      const entry=submittedTasks.get(n.id),submitted=entry?.task,success=entry?.success,state=element.querySelector('.taskgraph-node-status');
       element.querySelector('[data-inspect-card]').hidden=!submittedTasks.get(n.id)?.result;
       element.classList.toggle('needs-definition',!!errors.length);
       element.classList.toggle('task-running',submitted?.status==='RUNNING');
       element.classList.toggle('task-preparing',!!submitted?.preparing&&submitted.status==='RUNNING');
       element.classList.toggle('task-failed',!!submitted&&/FAIL|ERROR|LOST|TIMED_OUT|BLOCK/.test(submitted.status));
-      if(submitted){
+      let html='';
+      if(submitted&&!(submitted.status==='SUCCESS'&&success)){
         const label=submitted.preparing&&submitted.status==='RUNNING'?'Preparing run':null;
-        const html=host().badge(submitted.status,label)+' '+host().timer(submitted);
-        if(state.dataset.markup!==html){state.innerHTML=html;state.dataset.markup=html;}
+        html=`<span class="taskgraph-card-result">${host().badge(submitted.status,label)} ${host().timer(submitted)}</span>`;
         state.title=submitted.progress||submitted.message||'Status of the submitted card';
-      }else{
-        state.textContent=reading?'◌ Reading source…':errors.length?'○ Needs definition':'✓ Defined';
-        delete state.dataset.markup;
+      }else if(!submitted&&(!success||errors.length||reading)){
+        html=reading?'◌ Reading source…':errors.length?'○ Needs definition':'✓ Defined';
         state.title=errors[0]||'';
-      }
-      state.classList.toggle('ready',!submitted&&!errors.length&&!reading);
+      }else state.title='';
+      if(success)html+=successMarkup(success);
+      if(state.dataset.markup!==html){state.innerHTML=html;state.dataset.markup=html;}
+      state.classList.toggle('ready',!submitted&&!success&&!errors.length&&!reading);
     }
     for(const n of model.setup){const element=$('graph-setup-list').querySelector(`[data-graph-setup="${n.id}"]`);if(element)element.querySelector('.taskgraph-setup-state').textContent=editors.get(editorKey(n.id))?.busy()?'◌':taskIssues(n).length?'○':'✓';}
     const context=effectiveAt(documentRoot,trail),inherited=trail.length&&model.inherit_connection!==false;
@@ -282,7 +336,7 @@
     const current=$('graph-prerequisite').value;$('graph-prerequisite').innerHTML='<option value="">Choose a prerequisite…</option>'+model.nodes.filter(other=>other!==n&&!incoming.some(e=>e.from===other.id)).map(other=>`<option value="${E(other.id)}">${E(other.name)}</option>`).join('');$('graph-prerequisite').value=current;
   }
   function taskAt(id,path=trail){try{return [...levelAt(documentRoot,path).setup,...levelAt(documentRoot,path).nodes].find(n=>n.id===id);}catch(_){return null;}}
-  function editorFor(n){const path=[...trail],key=editorKey(n.id,path);if(editors.has(key))return editors.get(key);const root=document.createElement('div'),editor=cards().create(root,{rows:()=>taskAt(n.id,path)?.rows||[],request:(...args)=>host().request(...args),token:()=>snapshot?.token,connection:()=>effectiveAt(documentRoot,path).egp,before:group=>before(key+'-'+group),change:()=>{changed();renderCanvas();renderSetup();},status:()=>updateStatus()});editors.set(key,editor);return editor;}
+  function editorFor(n){const path=[...trail],key=editorKey(n.id,path);if(editors.has(key))return editors.get(key);const root=document.createElement('div'),editor=cards().create(root,{rows:()=>taskAt(n.id,path)?.rows||[],request:(...args)=>host().request(...args),token:()=>snapshot?.token,nativeBrowse:()=>!!snapshot?.windows,connection:()=>effectiveAt(documentRoot,path).egp,before:group=>before(key+'-'+group),change:()=>{changed();renderCanvas();renderSetup();},status:()=>updateStatus()});editors.set(key,editor);return editor;}
   function renderNavigation(){
     $('graph-breadcrumbs').hidden=!trail.length;const parts=[documentRoot.name,...trail.map((id,i)=>levelAt(documentRoot,trail.slice(0,i)).nodes.find(n=>n.id===id).name)];
     const html=parts.map((name,i)=>i===parts.length-1?`<span aria-current="page">${E(name)}</span>`:`<button type="button" data-key-row data-graph-level="${i}">${E(name)}</button><span aria-hidden="true">›</span>`).join('');
@@ -449,12 +503,12 @@
     if(!model.egp&&activePage)loadConnection();
   }
   function restoreHistory(next){const beforeStack=history.before,afterStack=history.after,path=[...trail];reset(next,filename);history.before=beforeStack;history.after=afterStack;dirty=true;let valid=[];for(const id of path){try{levelAt(documentRoot,[...valid,id]);valid.push(id);}catch(_){break;}}navigate(valid);updateStatus();}
-  async function saveDefinition(graph,{portable=false,copy=false}={}){
+  async function saveDefinition(graph,{copy=false}={}){
     if(pending())return;
     const current=generation,sentRevision=editRevision;
     try{
       validate(graph);loading=true;updateStatus();message('Saving graph JSON…',false,'graph-file-status');
-      const result=await host().saveGraphFile(graph,{portable,current:()=>current===generation});
+      const result=await host().saveGraphFile(graph,{current:()=>current===generation});
       if(current!==generation)return;
       if(!result){message('',false,'graph-file-status');return;}
       const newer=editRevision!==sentRevision;
@@ -545,7 +599,19 @@
   $('graph-shared-work').addEventListener('change',()=>{before('shared-work');model.shared_work={...(snapshot?.shared_work||model.shared_work),enabled:$('graph-shared-work').checked};changed();});
   for(const [id,key] of [['graph-inherit-connection','inherit_connection'],['graph-inherit-work','inherit_shared_work']])$(id).addEventListener('change',()=>{if(!trail.length)return;before(key);model[key]=$(id).checked;connectionState=effectiveAt(documentRoot,trail).egp?'ready':'idle';changed();openDrawer('settings');if(key==='inherit_connection'&&!model[key]&&!model.egp)loadConnection();});
   $('graph-shared-settings').addEventListener('click',()=>{refreshShared=true;host().navigate('files');$('settings-shared-work').open=true;$('shared-work-path').focus();});
-  $('graph-auto-connection').addEventListener('click',()=>loadConnection());$('graph-browse-connection').addEventListener('click',()=>$('graph-connection-upload').click());
+  $('graph-auto-connection').addEventListener('click',()=>loadConnection());
+  $('graph-browse-connection').addEventListener('click',async()=>{
+    if(!snapshot?.windows){$('graph-connection-upload').click();return;}
+    const current=generation,owner=model,token=++connectionToken;
+    connectionState='loading';updateStatus();
+    $('graph-connection-status').textContent='Choose a connection EGP…';
+    try{
+      const result=await host().request('/api/task-graph-browse',{suffix:'.egp'});
+      if(current!==generation||token!==connectionToken||owner!==model)return;
+      if(result.file){await loadConnection(result.file.origin_path||result.file.path,false);return;}
+      connectionState=model.egp?'ready':'idle';$('graph-connection-status').textContent='';updateStatus();
+    }catch(e){if(current===generation&&token===connectionToken){connectionState='error';$('graph-connection-status').textContent=e.message;updateStatus();}}
+  });
   $('graph-connection-upload').addEventListener('change',async event=>{const file=event.target.files[0];event.target.value='';if(!file)return;const current=generation,token=++connectionToken;connectionState='loading';updateStatus();try{if(!/\.egp$/i.test(file.name))throw Error('Choose an EGP file.');const ref=await cards().upload(file,'/api/upload?target=stream&name='+encodeURIComponent(file.name),snapshot?.token,text=>{if(current===generation&&token===connectionToken)$('graph-connection-status').textContent=text;});if(current===generation&&token===connectionToken)await loadConnection(ref.path,false);}catch(e){if(current===generation&&token===connectionToken){connectionState='error';$('graph-connection-status').textContent=e.message;updateStatus();}}});
   $('graph-connect').addEventListener('click',()=>{if(!selected||isSetup(selected))return;linkFrom=linkFrom===selected?null:selected;renderCanvas();focusCanvas();});
   $('graph-add-dependency').addEventListener('click',()=>{const from=$('graph-prerequisite').value;if(from&&selected)connect(from,selected);});
@@ -564,7 +630,6 @@
   $('graph-refresh-sources').addEventListener('click',refreshSources);
   $('graph-zoom-in').addEventListener('click',()=>zoomTo(model.viewport.zoom*1.2));$('graph-zoom-out').addEventListener('click',()=>zoomTo(model.viewport.zoom/1.2));$('graph-zoom-reset').addEventListener('click',()=>zoomTo(1));
   $('graph-save').addEventListener('click',()=>saveDefinition(clean(documentRoot)));
-  $('graph-export').addEventListener('click',()=>saveDefinition(clean(documentRoot),{portable:true}));
   $('graph-load').addEventListener('click',()=>{if(!dirty||confirm('Open another graph and replace this draft?'))$('graph-import').click();});
   $('graph-new').addEventListener('click',()=>{if(dirty&&!confirm('Start a new graph? Save this draft first if you want to keep it.'))return;reset(empty(snapshot?.shared_work));$('graph-file-menu').open=false;});
   async function replaceGraph(file){

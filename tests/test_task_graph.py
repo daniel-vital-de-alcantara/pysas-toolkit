@@ -43,6 +43,11 @@ def seed_legacy_saved_graph(app, value):
     ui.atomic_json(path,graph.validate(value))
 
 
+def legacy_portable(app, value):
+    validated = graph.validate(value, require_checksums=True)
+    return json.dumps(ui_stream.portable(validated, graph.assets(app, validated))).encode('utf-8')
+
+
 class TaskGraphTests(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory();self.root=Path(self.temp.name).resolve();shutil.copy2(ROOT/'pysas.py',self.root/'pysas.py');self.app=ui.Workbench(self.root)
@@ -67,17 +72,24 @@ class TaskGraphTests(unittest.TestCase):
         duplicate=copy.deepcopy(value);duplicate['nodes'][1]['rows'][0]['id']='empty'
         with self.assertRaisesRegex(ValueError,'unique'):graph.validate(duplicate)
 
-    def test_linked_and_portable_json_never_launch_sas_or_write_a_graph_library(self):
+    def test_graph_file_saves_paths_and_active_inline_code_without_running_sas(self):
         value=self.populated()
+        value['nodes'][0]['rows'][1]['code']='%put inactive;'
         with patch.object(self.app,'launch',side_effect=AssertionError('Editor must not execute')),patch('engine.run_sas',side_effect=AssertionError('Editor must not execute')):
-            loaded=graph.import_document(self.app,json.dumps(value).encode());portable=json.loads(graph.export(self.app,value))
+            saved=graph.file_definition(value)
+            self.assertEqual(saved['format'],graph.FILE_FORMAT)
+            self.assertEqual(saved['egp'],dict(path=str(self.project),name=self.project.name))
+            self.assertEqual(saved['nodes'][0]['rows'][1]['file'],dict(path=str(self.source),name=self.source.name))
+            self.assertNotIn('code',saved['nodes'][0]['rows'][1]);self.assertNotIn('assets',saved)
+            self.assertEqual(saved['nodes'][0]['rows'][0]['code'],'%let ids=12;')
+            loaded=graph.import_document(self.app,json.dumps(saved).encode())
         self.assertEqual(loaded['viewport'],value['viewport']);self.assertEqual(loaded['nodes'][0]['rows'][1]['file']['sections'],['Extract'])
-        self.assertEqual(portable['id'],value['id']);self.assertEqual(len(portable['assets']),2)
+        self.assertEqual(loaded['id'],value['id'])
         self.assertFalse((self.app.settings/'graphs').is_dir());self.assertFalse((self.app.storage/'artifacts').is_dir())
 
     def test_portable_json_restores_sources_setup_order_outputs_and_view_on_another_pc(self):
         value=self.populated();value['shared_work']=dict(enabled=True,path='/server/shared',libref='VDI')
-        raw=graph.export(self.app,value);self.source.unlink();self.project.unlink()
+        raw=legacy_portable(self.app,value);self.source.unlink();self.project.unlink()
         second=self.root/'second';second.mkdir();shutil.copy2(ROOT/'pysas.py',second/'pysas.py');app=ui.Workbench(second)
         try:
             restored=graph.import_document(app,raw)
@@ -88,13 +100,48 @@ class TaskGraphTests(unittest.TestCase):
         finally:app.stream_jobs.close()
 
     def test_tampered_or_cyclic_import_is_atomic(self):
-        value=json.loads(graph.export(self.app,self.populated()));value['assets'][next(iter(value['assets']))]='AAAA'
+        value=json.loads(legacy_portable(self.app,self.populated()));value['assets'][next(iter(value['assets']))]='AAAA'
         before=list((self.app.tasks/'stream-sources').glob('*')) if (self.app.tasks/'stream-sources').exists() else []
         with self.assertRaises(ValueError):graph.import_document(self.app,json.dumps(value).encode())
         after=list((self.app.tasks/'stream-sources').glob('*')) if (self.app.tasks/'stream-sources').exists() else []
         self.assertEqual(before,after)
         value['edges'].append({'from':'Report','to':'Extract'})
         with self.assertRaisesRegex(ValueError,'Circular'):graph.import_document(self.app,json.dumps(value).encode())
+
+    def test_graph_reopens_changed_linked_sources_and_reports_missing_files_locally(self):
+        value=self.populated()
+        selected=dict(id='p_A',program_id='A',name='Extract',flow='Unassigned')
+        value['nodes'][0]['rows'].append(dict(id='project_A',source_kind='egp',project=ui_stream.describe(self.app,self.project),programs=[selected]))
+        saved=graph.file_definition(value)
+        self.assertEqual(saved['nodes'][0]['rows'][-1]['programs'][0]['program_id'],'A')
+        self.assertNotIn('file',saved['nodes'][0]['rows'][-1]['programs'][0])
+        self.source.write_text('%put old;\n* (please do not delete) section_start: New;\n%put current;\n* (please do not delete) section_end: New;\n',encoding='utf-8')
+        current_project=self.root/'latest.egp'
+        with zipfile.ZipFile(self.project) as original, zipfile.ZipFile(current_project,'w') as new:
+            new.writestr('project.xml',original.read('project.xml'));new.writestr('A/code.sas','%put current_egp;')
+        current_project.replace(self.project)
+        for definition in (saved,value):  # V3 paths and V2 checksums from earlier previews
+            loaded=graph.import_document(self.app,json.dumps(definition).encode())
+            rows=loaded['nodes'][0]['rows']
+            self.assertEqual(rows[1]['file']['sections'],['New']);self.assertEqual(rows[1]['sections'],['Extract'])
+            self.assertEqual(ui_stream.read_asset(self.app,rows[2]['programs'][0]['file'],'.sas'),b'%put current_egp;')
+        rows[1]['sections']=['New'];rows[1]['section']=''
+        self.source.write_text(self.source.read_text(encoding='utf-8').replace('%put current;', '%put changed_after_open;'),encoding='utf-8')
+        folder,_,_=graph.prepare(self.app,loaded,task_id='Extract')
+        submitted=(folder/'tasks/task_Extract/source.sas').read_text(encoding='utf-8')
+        self.assertIn('%put changed_after_open;',submitted);self.assertIn('%put current_egp;',submitted)
+        self.assertNotIn('assets',json.loads((folder/'task-graph.json').read_text(encoding='utf-8')))
+        self.source.unlink()
+        reopened=graph.import_document(self.app,json.dumps(saved).encode())
+        self.assertTrue(reopened['nodes'][0]['rows'][1]['file']['source_error'])
+        self.assertEqual(reopened['nodes'][1]['rows'][0]['analysis']['lines'],1)
+
+    def test_authoring_json_reopens_with_the_same_identity(self):
+        authored=dict(format=graph.AUTHORING_FORMAT,name='Monthly',nodes=[task('Report')],setup=[],edges=[])
+        opened=graph.import_document(self.app,json.dumps(authored).encode())
+        again=graph.import_document(self.app,json.dumps(authored,indent=2).encode())
+        self.assertEqual(opened['id'],again['id'])
+        authored['id']='monthly';self.assertEqual(graph.import_document(self.app,json.dumps(authored).encode())['id'],'monthly')
 
     def test_saved_data_roundtrip_remaps_new_graph_refs_and_preserves_existing_graphs(self):
         upload=self.app.upload({'target':['stream'],'name':['source.sas']},io.BytesIO(b'%put restored;'),14)

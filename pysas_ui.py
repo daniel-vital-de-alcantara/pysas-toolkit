@@ -40,7 +40,7 @@ import ui_storage
 import windows_clipboard
 from ui_support import KeepAwake, receive_upload, UPLOAD_LIMIT, launch_app_window
 
-VERSION = "0.4.0-preview.45"
+VERSION = "0.4.0-preview.46"
 APP_DIR = Path(__file__).resolve().parent
 ACTIVE = {"RUNNING", "STOPPING"}
 TEXT_SUFFIXES = {".sas", ".log", ".txt", ".csv", ".tsv", ".json", ".html", ".htm", ".xml"}
@@ -149,6 +149,14 @@ class Workbench:
     def run_bases(self):
         return [(self.tasks / 'files', 'file'), (self.tasks / 'schedules', 'schedule'),
                 (self.root / 'runner/runs', 'file'), (self.root / 'runs', 'schedule')]
+
+    def run_directories(self):
+        for root, kind in self.run_bases():
+            if not root.is_dir(): continue
+            for path in root.iterdir():
+                if path.name.startswith('.') or path.is_symlink() or not path.is_dir() or not path.resolve().is_relative_to(root):
+                    continue
+                if self.relative(path).replace('\\', '/') not in self.legacy_moves: yield path, kind
 
     def run_folder(self, value):
         return ui_storage.run_folder(self.root, value, self.tasks)
@@ -1154,42 +1162,38 @@ class Workbench:
 
     def history(self, limit=500):
         records = []
-        for root, kind in self.run_bases():
-            if not root.exists():
-                continue
-            for path in root.iterdir():
-                if path.name.startswith(".") or path.is_symlink() or not path.is_dir() or not path.resolve().is_relative_to(root):
-                    continue
-                if self.relative(path).replace("\\", "/") in self.legacy_moves: continue
-                row = {"path": self.relative(path), "name": path.name, "kind": kind,
-                       "status": "UNKNOWN", "elapsed": None, "started": path.stat().st_mtime}
-                if (path/'task-graph-plan.json').is_file():row['kind']='graph'
-                status = path / "status.txt"
-                if status.is_file():
-                    values = dict(line.split("=", 1) for line in read_text(status).splitlines() if "=" in line)
-                    row.update(name=values.get("source", path.name), status=values.get("status", "UNKNOWN"))
-                    try:
-                        row["elapsed"] = float(values["elapsed_seconds"])
-                        row["started"] = datetime.fromisoformat(values["started"]).timestamp()
-                    except (KeyError, ValueError):
-                        pass
-                summary = path / "run_summary.csv"
-                if summary.is_file():
-                    tasks = list(csv.DictReader(io.StringIO(read_text(summary))))
-                    row["tasks"] = len(tasks)
-                    if row["status"] == "UNKNOWN": row["status"] = "SUCCESS" if all(t["status"] in {"SUCCESS", "SKIPPED_SUCCESS", "SKIPPED_PREVIOUS", "ALWAYS_RUN_DEFINITION"} for t in tasks) else "FAILED"
-                row["updated"] = max([path.stat().st_mtime] + [p.stat().st_mtime for p in (status, summary) if p.is_file()])
-                row["finished"] = row["updated"] if row["status"] not in ACTIVE | {"UNKNOWN"} else None
-                row["original_name"] = row["name"]
-                row["name"] = read_json(path / "run-display.json", {}).get("name") or row["name"]
-                records.append(row)
+        for path, kind in self.run_directories():
+            row = {"path": self.relative(path), "name": path.name, "kind": kind,
+                   "status": "UNKNOWN", "elapsed": None, "started": path.stat().st_mtime}
+            if (path/'task-graph-plan.json').is_file():row['kind']='graph'
+            status = path / "status.txt"
+            if status.is_file():
+                values = dict(line.split("=", 1) for line in read_text(status).splitlines() if "=" in line)
+                row.update(name=values.get("source", path.name), status=values.get("status", "UNKNOWN"))
+                try:
+                    row["elapsed"] = float(values["elapsed_seconds"])
+                    row["started"] = datetime.fromisoformat(values["started"]).timestamp()
+                except (KeyError, ValueError):
+                    pass
+            summary = path / "run_summary.csv"
+            if summary.is_file():
+                tasks = list(csv.DictReader(io.StringIO(read_text(summary))))
+                row["tasks"] = len(tasks)
+                if row["status"] == "UNKNOWN": row["status"] = "SUCCESS" if all(t["status"] in {"SUCCESS", "SKIPPED_SUCCESS", "SKIPPED_PREVIOUS", "ALWAYS_RUN_DEFINITION"} for t in tasks) else "FAILED"
+            row["updated"] = max([path.stat().st_mtime] + [p.stat().st_mtime for p in (status, summary) if p.is_file()])
+            row["finished"] = row["updated"] if row["status"] not in ACTIVE | {"UNKNOWN"} else None
+            row["original_name"] = row["name"]
+            row["name"] = read_json(path / "run-display.json", {}).get("name") or row["name"]
+            records.append(row)
         return sorted(records, key=lambda x: x["updated"], reverse=True)[:limit]
 
     def state(self, refresh=False):
         if refresh:
             self.invalidate_lists()
         with self.lock:
-            commands = json.loads(json.dumps(sorted(self.commands.values(), key=lambda x: (x.get("status") in ACTIVE,x["started"]), reverse=True)[:200]))
+            ordered = sorted(self.commands.values(), key=lambda x: (x.get("status") in ACTIVE,x["started"]), reverse=True)
+            visible_count = max(200, sum(c.get('status') in ACTIVE for c in ordered))
+            commands = json.loads(json.dumps(ordered[:visible_count]))
         for command in commands:
             if command.get("server"): command["server"].pop("query", None)
         history = [dict(row) for row in self.cached_listing("history", self.history, 15)]
@@ -1629,9 +1633,10 @@ class Handler(BaseHTTPRequestHandler):
             self.respond({"error": "Refresh the workbench before trying again."}, 403)
             return
         try:
-            self.server.app.invalidate_lists()
             length = int(self.headers.get("Content-Length", "0"))
             url = urlsplit(self.path)
+            if url.path not in {'/api/task-graph-file', '/api/task-graph-history'}:
+                self.server.app.invalidate_lists()
             if url.path == "/api/parameters/import":
                 if not 0 <= length <= ui_parameters.PARAMETER_LIMIT:
                     raise ValueError("Parameter files must be 128 KB or smaller.")
@@ -1685,9 +1690,20 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(ui_graph.save(self.server.app, data))
             elif self.path == '/api/task-graph-refresh':
                 self.respond({"graph":ui_task_graph.refresh(self.server.app,data.get("graph"))})
-            elif self.path == '/api/task-graph-export':
-                self.respond(ui_task_graph.export(self.server.app, data.get('graph')),
-                             content_type='application/json; charset=utf-8')
+            elif self.path == '/api/task-graph-history':
+                self.respond(ui_task_graph.card_history(self.server.app, data))
+            elif self.path == '/api/task-graph-file':
+                definition = ui_task_graph.file_definition(data.get('graph'))
+                self.respond((json.dumps(definition, ensure_ascii=False, indent=2)+'\n').encode('utf-8'))
+            elif self.path == '/api/task-graph-browse':
+                if os.name != 'nt': raise ValueError('Enter the local source path to link a file on this computer.')
+                from windows_app import browse_source
+                app = self.server.app
+                suffix = data.get('suffix')
+                if suffix not in ('.sas', '.egp'): raise ValueError('Choose a SAS or EGP source.')
+                path = browse_source(suffix, app.folders()['inputs'])
+                if path and Path(path).suffix.lower() != suffix: raise ValueError('Choose a '+suffix+' file.')
+                self.respond({'file': dict(ui_stream.describe(app, path), origin_path=str(app.input_path(path))) if path else None})
             elif self.path == '/api/task-graph-check':
                 graph = ui_task_graph.validate(data.get('graph'))
                 levels=list(ui_task_graph.levels(graph))

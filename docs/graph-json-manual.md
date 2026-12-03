@@ -10,6 +10,7 @@ below. In PySAS, choose **Graph → File → Open JSON…**, then review and sav
 ```json
 {
   "format": "pysas-task-graph-authoring-2",
+  "id": "daily_extracts",
   "name": "Daily extracts",
   "workers": 10,
   "egp": "C:/SAS/connection.egp",
@@ -74,7 +75,7 @@ hashed and scanned locally during import. The AI does **not** need file hashes o
 base64 assets. Missing/disallowed paths cause a clear import error: correct the
 paths or configure the input folder, then restore again. Import never starts SAS.
 Embedded EGP program selection is available in the editor; use the editor to add
-those sources and export a portable template instead of inventing program IDs.
+those sources and save the graph JSON.
 
 ## A graph card contains another graph
 
@@ -107,7 +108,7 @@ array. The inner graph uses the same fields, and may contain more graph cards:
 }
 ```
 
-Authoring import supplies graph formats/IDs, source IDs and positions if omitted.
+Authoring import supplies graph formats and IDs, source IDs and positions if omitted. Keep an explicit graph ID when editing the same plan over time so its card history stays attached.
 Graph card IDs remain required and must be unique alongside tasks/setup at their
 own level. Different embedded graphs can reuse local IDs. Arrows connect sibling
 cards in one level; link to the graph card to order its whole inner process.
@@ -178,33 +179,25 @@ all downstream tasks. Setup always applies. Run again preserves the exact scope.
 Graph launches stay on the canvas, with Preparing run shown on the submitted cards. Inspect the whole run and
 individual tasks for elapsed time, source, logs, results, Copy/Download and ZIP.
 The parent `run.log` consolidates task logs. Run again creates a fresh run from
-saved choices and current linked sources. This version does not resume graph
-attempts; Excel schedule continuation remains separate.
+saved choices and current linked sources. Continue graph keeps completed task results and submits the unfinished cards in scope.
 
-## Editor/export format and portability
+## Saved graph files
 
-The app saves/exports `pysas-task-graph-2`. It has the same graph structure, plus
-source-row/program IDs and file references `{ "path": "...", "name": "program.sas",
-"sha256": "64 lowercase hexadecimal characters", "origin_path": "optional original path" }`.
-Connection/source EGP references have the same shape. EGP rows contain `project`
-and ordered `programs` with `program_id`, `id`, `name`, `flow`, `file` and scope.
-Do not invent hashes: preserve app-exported references or use the authoring format.
-
-**Save portable copy…** embeds SAS and EGP bytes under `assets`, keyed by SHA-256 with
-base64 values, for restoration on another installation. Keep that exported JSON
-unchanged when only analyzing its contents. To edit structure, retain the original
-IDs/references/assets, or generate an authoring plan with accessible local paths.
-Imports get a fresh graph ID; restoring a file does not overwrite another saved
-graph automatically. Normal Save protects against another window's newer edits.
+The app saves `pysas-task-graph-3`. SAS and EGP references have the form
+`{ "path": "C:/SAS/program.sas", "name": "program.sas" }`. EGP rows contain a `project`
+path and ordered `programs` with `program_id`, `id`, `name`, `flow` and scope.
+Only **Write code** rows store SAS code inside the graph file. Opening or running
+a graph reads linked files from their paths. Earlier portable files with embedded
+assets still open. Keep the same graph and task IDs to retain exact card history.
 
 Limits per level: 200 task/graph nodes, 100 setup cards and 2,000 links. Total
 limits: 1,000 cards, 5,000 links, 1,000 source programs, 16 MB inline code and
 nesting up to 8 levels deep. Files: 16 MB per SAS source, 64 MB per EGP;
-the combined source/asset limits from Run stream also apply. Graph JSON can be
-up to 128 MB with embedded assets; saved editable definitions up to 20 MB.
+the combined input limits from Run stream also apply. Editable graph files can
+be up to 20 MB. The importer accepts older portable files up to 128 MB.
 
 Older `pysas-task-graph-1` and `pysas-task-graph-authoring-1` files remain
-importable. New saves/exports use version 2 so older previews reject the document
+importable. New saves use version 3 so older previews reject the document
 instead of silently discarding nested graph cards. Keep a backup when changing
 versions. The legacy CLI `pysas-graph-1` workflow remains separate.
 

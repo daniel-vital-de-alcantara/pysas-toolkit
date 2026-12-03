@@ -491,8 +491,8 @@ class HttpTests(unittest.TestCase):
             nested=dict(value,id='nested_check',nodes=[dict(id='Group',name='Inner graph',kind='graph',graph=value)],edges=[])
             status,body,_=self.request('POST','/api/task-graph-check',json.dumps({'graph':nested}),headers);self.assertEqual(status,200,body)
             self.assertEqual(json.loads(body),dict(nodes=3,setup=0,edges=1,graphs=2))
-            status,raw,_=self.request('POST','/api/task-graph-export',payload,headers);self.assertEqual(status,200,raw)
-            self.assertEqual(json.loads(raw)['assets'],{})
+            status,raw,_=self.request('POST','/api/task-graph-file',payload,headers);self.assertEqual(status,200,raw)
+            self.assertNotIn('assets',json.loads(raw));self.assertEqual(json.loads(raw)['format'],ui_task_graph.FILE_FORMAT)
             status,body,_=self.request('POST','/api/task-graph-import',raw,headers);self.assertEqual(status,200,body);restored=json.loads(body)['graph']
             self.assertEqual(restored['edges'],value['edges']);self.assertEqual(restored['id'],value['id'])
             self.assertFalse((self.server.app.settings/'graphs').is_dir())
@@ -500,6 +500,19 @@ class HttpTests(unittest.TestCase):
             status,body,_=self.request('GET',path);self.assertEqual(status,200,body)
         value['edges'].append({'from':'B','to':'A'})
         self.assertEqual(self.request('POST','/api/task-graph-check',json.dumps({'graph':value}),headers)[0],400)
+
+    def test_graph_browse_returns_an_original_path_and_handles_cancel(self):
+        from types import SimpleNamespace
+
+        source=(self.root/'linked.sas').resolve();source.write_text('%put linked;',encoding='utf-8')
+        headers={'X-PySAS-Token':self.server.token};payload=json.dumps({'suffix':'.sas'})
+        self.assertEqual(self.request('POST','/api/task-graph-browse',payload)[0],403)
+        with patch('pysas_ui.os',SimpleNamespace(name='nt',path=os.path)),patch('windows_app.browse_source',side_effect=[str(source),None]):
+            status,raw,_=self.request('POST','/api/task-graph-browse',payload,headers)
+            self.assertEqual(status,200,raw);self.assertEqual(json.loads(raw)['file']['origin_path'],str(source))
+            status,raw,_=self.request('POST','/api/task-graph-browse',payload,headers)
+            self.assertEqual(status,200,raw);self.assertIsNone(json.loads(raw)['file'])
+        self.assertFalse((self.server.app.tasks/'stream-sources').exists())
 
     def test_stream_preparation_returns_a_job_while_source_analysis_remains_available(self):
         import egp_extract

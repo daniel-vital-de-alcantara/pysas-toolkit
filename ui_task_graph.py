@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import csv
 import io
 import json
 import math
@@ -16,8 +17,9 @@ import egp_extract
 import ui_stream
 
 FORMAT = 'pysas-task-graph-2'
+FILE_FORMAT = 'pysas-task-graph-3'
 AUTHORING_FORMAT = 'pysas-task-graph-authoring-2'
-FORMATS = {FORMAT, 'pysas-task-graph-1'}
+FORMATS = {FILE_FORMAT, FORMAT, 'pysas-task-graph-1'}
 AUTHORING_FORMATS = {AUTHORING_FORMAT, 'pysas-task-graph-authoring-1'}
 REQUEST_LIMIT = 20 * 1024**2
 MAX_DEPTH = 8
@@ -37,13 +39,13 @@ def number(value, low, high):
     return value
 
 
-def validate(value, *, _depth=0, _budget=None):
+def validate(value, *, require_checksums=False, _depth=0, _budget=None):
     if _depth > MAX_DEPTH: raise ValueError('Graphs can be nested up to 8 levels deep.')
     if _budget is None: _budget = dict(cards=0, rows=0, inline=0, edges=0)
     if not isinstance(value, dict) or value.get('format') not in FORMATS:
         raise ValueError('Choose a PySAS task graph JSON.')
     # Each task uses the same source/selection schema as Run stream.
-    defaults = ui_stream.validate(dict(value, format=ui_stream.FORMAT, rows=[]))
+    defaults = ui_stream.validate(dict(value, format=ui_stream.FORMAT, rows=[]), allow_paths=not require_checksums)
     workers = value.get('workers', 10)
     if type(workers) is not int or not 1 <= workers <= 32: raise ValueError('Choose 1 to 32 parallel tasks.')
     view = value.get('viewport', {})
@@ -74,12 +76,12 @@ def validate(value, *, _depth=0, _budget=None):
             if kind == 'graph':
                 if key == 'setup': raise ValueError('Shared setup must contain source cards, not graphs.')
                 if node.get('rows'): raise ValueError('Graph cards contain a graph, not source rows.')
-                child = validate(node.get('graph'), _depth=_depth+1, _budget=_budget)
+                child = validate(node.get('graph'), require_checksums=require_checksums, _depth=_depth+1, _budget=_budget)
                 result[key].append(dict(id=key_id, name=ui_stream.label(node.get('name', ''), 'Untitled graph'), kind='graph', rows=[],
                     x=number(node.get('x', 0), -100000, 100000), y=number(node.get('y', 0), -100000, 100000), graph=child))
                 continue
             if node.get('graph') is not None: raise ValueError('Use a graph card to contain a nested graph.')
-            stream = ui_stream.validate(dict(node, format=ui_stream.FORMAT, egp=None, shared_work={}))
+            stream = ui_stream.validate(dict(node, format=ui_stream.FORMAT, egp=None, shared_work={}), allow_paths=not require_checksums)
             for row in stream['rows']:
                 original = next(r for r in node['rows'] if r['id'] == row['id'])
                 if original.get('legacy_source'):
@@ -161,10 +163,15 @@ def validate_saved(value):
     return validate_graph(value)
 
 
+def definition_id(value):
+    canonical = json.dumps(value, sort_keys=True, ensure_ascii=False).encode('utf-8')
+    return 'g_' + hashlib.sha256(canonical).hexdigest()[:48]
+
+
 def migrate(app, value):
     from pysas import validate_graph
     old = validate_graph(value)
-    graph = dict(format=FORMAT, id=uuid.uuid4().hex, name=old['name'], workers=old['workers'], setup=[], nodes=[], edges=old['edges'])
+    graph = dict(format=FORMAT, id=definition_id(value), name=old['name'], workers=old['workers'], setup=[], nodes=[], edges=old['edges'])
     if old.get('connection'):
         try: graph['egp'] = ui_stream.describe(app, old['connection'])
         except (OSError, ValueError): pass
@@ -194,11 +201,28 @@ def migrate(app, value):
     return hydrate(app, validate(graph))
 
 
-def export(app, value):
+def file_definition(value):
+    """The editable graph records source paths; submitted inputs live in task folders."""
+    def path_ref(ref):
+        return dict(path=ref.get('origin_path') or ref['path'], name=ref['name']) if ref else None
+
     graph = validate(value)
-    raw = json.dumps(ui_stream.portable(graph, assets(app, graph)), ensure_ascii=False, indent=2).encode('utf-8')
-    if len(raw) > ui_stream.JSON_LIMIT: raise ValueError('Portable graph JSON exceeds 128 MB.')
-    return raw
+    for _, level in levels(graph):
+        level['format'] = FILE_FORMAT
+        level['egp'] = path_ref(level['egp'])
+        for row in local_rows(level):
+            kind = row['source_kind']
+            if kind != 'inline': row.pop('code')
+            row['file'] = path_ref(row['file']) if kind == 'file' else None
+            row['project'] = path_ref(row['project']) if kind == 'egp' else None
+            if kind == 'egp':
+                for program in row['programs']: program.pop('file')
+            else: row['programs'] = []
+    return graph
+
+
+def write_definition(path, value):
+    path.write_text(json.dumps(file_definition(value),ensure_ascii=False,indent=2),encoding='utf-8')
 
 
 def import_document(app, raw):
@@ -207,9 +231,11 @@ def import_document(app, raw):
     if not isinstance(value, dict): raise ValueError('Choose a PySAS graph JSON.')
     if value.get('format') in AUTHORING_FORMATS: return authoring(app, value)
     if value.get('format') == 'pysas-graph-1': return migrate(app, value)
-    graph = validate(value)
-    if 'assets' in value: ui_stream.import_assets(app, asset_refs(graph), value['assets'])
-    return hydrate(app, graph)
+    if 'assets' in value:
+        graph = validate(value, require_checksums=True)
+        ui_stream.import_assets(app, asset_refs(graph), value['assets'])
+        value = graph
+    return refresh(app, value)
 
 
 def refresh(app, value, *, execution=False):
@@ -222,18 +248,19 @@ def refresh(app, value, *, execution=False):
             if node.get('kind')=='graph':connections(node['graph'],(*path,node['id']),owner)
     if execution:connections(graph)
     for path, level in levels(graph):
-        document = json.loads(json.dumps(stream_document(level)))
+        document = stream_document(level)
         inherited = bool(path and level.get('inherit_connection', True)) or (execution and path not in used_connections)
-        if inherited: document['egp'] = None
-        # Inactive drafts are preserved in templates, but never submitted.
+        if inherited and execution: document['egp'] = None
+        # The editor may retain inactive entries while switching source types.
+        document['rows'] = [dict(row) for row in document['rows']]
         for row in document['rows']:
             if row['source_kind']=='file':row.update(code='',project=None,programs=[])
             elif row['source_kind']=='inline':row.update(file=None,project=None,programs=[])
             else:
                 row.update(file=None,code='')
-                for program in row['programs']:program['file']=None
-        updated = ui_stream.refresh_document(app, document)
-        if not inherited or execution: level['egp'] = updated['egp']
+                row['programs'] = [dict(program, file=None) for program in row['programs']]
+        updated = ui_stream.refresh_document(app, document, allow_paths=True, editing=not execution)
+        level['egp'] = updated['egp']
         level['shared_work'] = updated['shared_work']
         for original,fresh in zip(local_rows(level),updated['rows']):
             if execution:original.update(fresh)
@@ -453,17 +480,15 @@ def prepare(app, value, task_id=None, cancelled=lambda:False, progress=lambda te
                     _,_,forecast=ui_stream.prepare(app,nested_task_document(context,node,prefix,setup),destination=target,timing_cache=timing_cache,raw_assets=raw_assets)
                     definition['estimate']=forecast
         build(graph)
-        portable=json.dumps(ui_stream.portable(graph,raw_assets),ensure_ascii=False,indent=2)
-        if len(portable.encode('utf-8'))>ui_stream.JSON_LIMIT:raise ValueError('Portable graph JSON exceeds 128 MB.')
-        (folder/'task-graph.json').write_text(portable,encoding='utf-8')
+        write_definition(folder/'task-graph.json', graph if path or ids is not None else value)
         if path or ids is not None:
-            (folder/'graph-definition.json').write_text(json.dumps(validate(value),ensure_ascii=False,indent=2),encoding='utf-8')
+            write_definition(folder/'graph-definition.json', value)
         (folder/'task-graph-plan.json').write_text(json.dumps(manifest,ensure_ascii=False,indent=2),encoding='utf-8')
         for definition,child,target in groups:
             descendants=[dict(t,path=(folder/t['path']).relative_to(target).as_posix()) for t in manifest['tasks'] if t['node_path'][:len(definition['node_path'])]==definition['node_path'] and t['task_id']!=definition['task_id']]
             local=dict(name=definition['program'],graph_id=child['id'],workers=child['workers'],root_parent=definition['task_id'],tasks=descendants,mode='graph',started=None,graph_path=definition['node_path'])
             (target/'task-graph-plan.json').write_text(json.dumps(local,ensure_ascii=False,indent=2),encoding='utf-8')
-            (target/'graph-definition.json').write_text(json.dumps(child,ensure_ascii=False,indent=2),encoding='utf-8')
+            write_definition(target/'graph-definition.json', child)
         return folder,graph,manifest
     except BaseException:
         shutil.rmtree(folder);raise
@@ -487,6 +512,115 @@ def saved_member(folder, relative):
 
 def saved_json(folder, name):
     return json.loads(saved_member(folder, name).read_text(encoding='utf-8'))
+
+
+def saved_status(folder):
+    status = saved_member(folder, 'status.txt')
+    if not status.is_file(): return {}
+    with status.open(encoding='utf-8', errors='replace') as source:
+        values = dict(line.split('=', 1) for line in source.read(16384).splitlines() if '=' in line)
+    try:
+        started = datetime.fromisoformat(values['started']).timestamp()
+    except (KeyError, ValueError, OverflowError):
+        started = None
+    try:
+        elapsed = float(values['elapsed_seconds'])
+    except (KeyError, ValueError):
+        elapsed = None
+    finished = started + elapsed if started is not None and elapsed is not None else status.stat().st_mtime
+    return dict(name=values.get('source'), status=values.get('status'), elapsed=elapsed, finished=finished)
+
+
+def saved_results(app):
+    """Index completed task folders independently of the recent commands window."""
+    from pysas import safe_name
+    from ui_storage import FINISHED
+
+    latest, successes, names = {}, {}, {}
+
+    def remember(folder, task, graph_id=None, node_path=(), *, kind='task'):
+        status = task.get('status')
+        name = task.get('program') or task.get('name')
+        elapsed, finished = task.get('elapsed'), task.get('finished')
+        if finished is None and isinstance(task.get('started'), (int, float)) and isinstance(elapsed, (int, float)):
+            finished = task['started'] + max(0, elapsed - task.get('elapsed_base', 0))
+        if finished is None or 'reused_elapsed' in task or status is None:
+            disk = saved_status(folder)
+            finished = disk.get('finished') or finished
+            elapsed = elapsed if elapsed is not None else disk.get('elapsed')
+            status = status or disk.get('status')
+            name = name or disk.get('name')
+        if status not in FINISHED or not isinstance(name, str) or not name.strip() or not folder.is_dir(): return
+        if type(finished) not in (int, float) or not math.isfinite(finished): finished = folder.stat().st_mtime
+        if type(elapsed) not in (int, float) or not math.isfinite(elapsed) or elapsed < 0: elapsed = None
+        record = dict(name=name, kind=kind, status=status, elapsed=elapsed, finished=finished, path=app.relative(folder))
+
+        def newer(table, key):
+            if key not in table or finished > table[key]['finished']: table[key] = record
+
+        if graph_id and node_path: newer(latest, (graph_id, tuple(node_path), kind))
+        if status == 'SUCCESS':
+            if graph_id and node_path: newer(successes, (graph_id, tuple(node_path), kind))
+            newer(names, (kind, name.strip().casefold()))
+
+    for folder, run_kind in app.run_directories():
+        try:
+            if (folder/'task-graph-plan.json').is_file():
+                plan = saved_json(folder, 'task-graph-plan.json')
+                result_file = folder/'graph-result.json'
+                result = saved_json(folder, 'graph-result.json') if result_file.is_file() else {}
+                actual = {t['task_id']:t for t in result.get('tasks', [])}
+                for task in plan['tasks']:
+                    try:
+                        member = saved_member(folder, task['path'])
+                        remember(member, actual.get(task['task_id'], task), plan['graph_id'], task['node_path'], kind=task.get('kind','task'))
+                    except (OSError, ValueError, KeyError, TypeError): continue
+                if plan.get('root_parent') and result:
+                    record = dict(result, name=plan.get('card_name') or plan['name'].rsplit(' / ',1)[-1], finished=result_file.stat().st_mtime)
+                    remember(folder, record, plan['graph_id'], plan.get('graph_path'), kind='graph')
+            elif run_kind == 'file':
+                remember(folder, saved_status(folder))
+            elif (folder/'run_summary.csv').is_file():
+                with saved_member(folder, 'run_summary.csv').open(encoding='utf-8-sig', errors='replace', newline='') as source:
+                    for task in csv.DictReader(source):
+                        if task.get('status') != 'SUCCESS' or not task.get('task_id'): continue
+                        member = saved_member(folder, 'tasks/'+safe_name(task['task_id']))
+                        if member.is_dir(): remember(member, dict(task, elapsed=None))
+        except (OSError, ValueError, KeyError, TypeError): continue
+    return latest, successes, names
+
+
+def card_history(app, data):
+    graph_id = identifier(data.get('graph_id'))
+    cards = data.get('cards')
+    if not isinstance(cards, list) or len(cards) > 200: raise ValueError('Choose cards from a single graph level.')
+    queries = []
+    for card in cards:
+        if not isinstance(card, dict): raise ValueError('Choose a valid card.')
+        path, kind = card.get('path'), card.get('kind')
+        if not isinstance(path, list) or not 1 <= len(path) <= MAX_DEPTH+1 or kind not in ('task','graph'):
+            raise ValueError('Choose a valid card path and kind.')
+        queries.append((tuple(identifier(part) for part in path), kind, ui_stream.label(card.get('name','')).casefold()))
+
+    listing = app.cached_listing('graph-results', lambda:saved_results(app), 30)
+    if not listing: return {'cards': [], 'loading': True}
+    latest, successes, names = listing
+    def existing(record):
+        try:
+            return record if record and app.resolve(record['path']).is_dir() else None
+        except (OSError, ValueError):
+            return None
+
+    results = []
+    for path, kind, name in queries:
+        key = (graph_id, path, kind)
+        last = existing(latest.get(key))
+        success = existing(successes.get(key))
+        match = 'card' if success else 'name'
+        if not success: success = existing(names.get((kind, name)))
+        if last or success:
+            results.append(dict(path=path, latest=last, success=dict(success, match=match) if success else None))
+    return {'cards': results, 'loading': False}
 
 
 def can_continue(folder, status):
@@ -581,11 +715,12 @@ def prepare_continuation(app, prior, started, cancelled, progress):
                 workers=prior['workers'], started=started, mode='restart' if prior['restart'] else 'continue',
                 elapsed_base=prior['elapsed'], parts=prior['parts'], continued_from='' if prior['restart'] else app.relative(source),
                 tasks=[])
+    if plan.get('root_parent'): plan['card_name'] = prior['plan'].get('card_name') or prior['plan']['name']
     folder = run_directory(app)
     try:
-        shutil.copy2(saved_member(prior['root'], 'task-graph.json'), folder / 'task-graph.json')
+        write_definition(folder/'task-graph.json', saved_json(prior['root'], 'task-graph.json'))
         if (source / 'graph-definition.json').is_file():
-            shutil.copy2(saved_member(source, 'graph-definition.json'), folder / 'graph-definition.json')
+            write_definition(folder/'graph-definition.json', saved_json(source, 'graph-definition.json'))
         for index, task in enumerate(prior['plan']['tasks'], 1):
             if cancelled(): raise InterruptedError('Cancelled before submission.')
             definition = {key: value for key, value in task.items() if key not in {'reused_elapsed', 'elapsed_base', 'refreshed_sources'}}
@@ -600,7 +735,8 @@ def prepare_continuation(app, prior, started, cancelled, progress):
             if task.get('kind') == 'graph':
                 target.mkdir(parents=True)
                 if not prior['restart'] and key not in prior['retained']: definition['elapsed_base'] = elapsed
-                names = ['task-graph-plan.json', 'graph-definition.json']
+                names = ['task-graph-plan.json']
+                write_definition(target/'graph-definition.json', saved_json(before, 'graph-definition.json'))
                 if key in prior['retained']: names += ['run.log', 'run_summary.csv', 'graph-result.json', 'status.txt']
                 for name in names:
                     shutil.copy2(saved_member(before, name), target / name)
@@ -624,18 +760,15 @@ def prepare_continuation(app, prior, started, cancelled, progress):
 
 
 def authoring(app, value):
-    """Bind AI/human-authored paths without weakening portable checksum validation."""
-    graph = json.loads(json.dumps(value));graph['format']=FORMAT;graph['id']=uuid.uuid4().hex
+    """Bind AI/human-authored paths and keep the same identity on subsequent opens."""
+    graph = json.loads(json.dumps(value))
     def bind(value,suffix):
         if not value:return None
-        path=value if isinstance(value,str) else value.get('path') if isinstance(value,dict) else None
-        if not isinstance(path,str):raise ValueError('Use a local '+suffix+' path.')
-        ref=ui_stream.describe(app,path)
-        if not ref['name'].lower().endswith(suffix):raise ValueError('Choose a '+suffix+' file.')
-        return ref
+        return ui_stream.file_ref({'path': value} if isinstance(value, str) else value, suffix, allow_paths=True)
     def visit(level,depth=0):
         if not isinstance(level,dict) or depth>MAX_DEPTH:raise ValueError('Graphs can be nested up to 8 levels deep.')
-        level['format']=FORMAT;level['id']=uuid.uuid4().hex;level['egp']=bind(level.get('egp'),'.egp')
+        if 'id' not in level: level['id'] = definition_id(level)
+        level['format']=FORMAT;level['egp']=bind(level.get('egp'),'.egp')
         for kind in ('setup','nodes'):
             if not isinstance(level.get(kind,[]),list):raise ValueError('Use a list of '+kind+' cards.')
             for index,node in enumerate(level.get(kind,[])):
@@ -649,6 +782,6 @@ def authoring(app, value):
                     row.setdefault('id','s_'+uuid.uuid4().hex);row.setdefault('source_kind','file');row.setdefault('programs',[])
                     if row.get('file'):row['file']=bind(row['file'],'.sas')
                     if row.get('project'):row['project']=bind(row['project'],'.egp')
-                    if row['source_kind']=='egp':raise ValueError('Authoring JSON supports file and inline sources. Select embedded EGP programs in the editor, then export a portable template.')
+                    if row['source_kind']=='egp':raise ValueError('Select embedded EGP programs in the editor and save the graph JSON.')
     visit(graph)
-    return hydrate(app,validate(graph))
+    return refresh(app,graph)
