@@ -37,6 +37,12 @@ def document(**values):
     return dict(format=graph.FORMAT,id='example',name='Example',setup=[],nodes=[],edges=[],**values)
 
 
+def seed_legacy_saved_graph(app, value):
+    path=app.settings/'graphs'/(value['id']+'.json')
+    path.parent.mkdir(parents=True,exist_ok=True)
+    ui.atomic_json(path,graph.validate(value))
+
+
 class TaskGraphTests(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory();self.root=Path(self.temp.name).resolve();shutil.copy2(ROOT/'pysas.py',self.root/'pysas.py');self.app=ui.Workbench(self.root)
@@ -52,7 +58,7 @@ class TaskGraphTests(unittest.TestCase):
     def test_blank_draft_is_saveable_but_dependencies_are_strict_and_setup_has_no_edges(self):
         value=document();value['nodes']=[dict(id='A',name='A',rows=[dict(id='empty',source_kind='file')],x=-30,y=10),task('B')]
         validated=graph.validate(value);self.assertEqual(validated['workers'],10);self.assertIsNone(validated['nodes'][0]['rows'][0]['file'])
-        saved=graph.save(self.app,{'graph':value});self.assertEqual(graph.load(self.app,saved['graph']['id'])['graph']['nodes'][0]['x'],-30)
+        saved=json.dumps(validated).encode();self.assertEqual(graph.import_document(self.app,saved)['nodes'][0]['x'],-30)
         value['setup']=[task('Setup')]
         for edges in ([{'from':'A','to':'B'},{'from':'B','to':'A'}],[{'from':'Setup','to':'A'}],[{'from':'A','to':'A'}],[{'from':'A','to':'Missing'}],[{'from':'A','to':'B'}]*2):
             with self.assertRaises(ValueError):graph.validate({**value,'edges':edges})
@@ -61,29 +67,28 @@ class TaskGraphTests(unittest.TestCase):
         duplicate=copy.deepcopy(value);duplicate['nodes'][1]['rows'][0]['id']='empty'
         with self.assertRaisesRegex(ValueError,'unique'):graph.validate(duplicate)
 
-    def test_save_load_export_check_never_launch_sas_and_revision_protects_another_window(self):
+    def test_linked_and_portable_json_never_launch_sas_or_write_a_graph_library(self):
         value=self.populated()
         with patch.object(self.app,'launch',side_effect=AssertionError('Editor must not execute')),patch('engine.run_sas',side_effect=AssertionError('Editor must not execute')):
-            saved=graph.save(self.app,{'graph':value});loaded=graph.load(self.app,'example')['graph'];artifact=graph.export(self.app,value)
+            loaded=graph.import_document(self.app,json.dumps(value).encode());portable=json.loads(graph.export(self.app,value))
         self.assertEqual(loaded['viewport'],value['viewport']);self.assertEqual(loaded['nodes'][0]['rows'][1]['file']['sections'],['Extract'])
-        self.assertEqual(graph.listing(self.app)[0]['nodes'],2);self.assertTrue(self.app.resolve(artifact['path']).is_file())
-        with self.assertRaisesRegex(ValueError,'another window'):graph.save(self.app,{'graph':value,'revision':'stale'})
-        value['name']='Updated';graph.save(self.app,{'graph':value,'revision':saved['revision']})
+        self.assertEqual(portable['id'],value['id']);self.assertEqual(len(portable['assets']),2)
+        self.assertFalse((self.app.settings/'graphs').is_dir());self.assertFalse((self.app.storage/'artifacts').is_dir())
 
     def test_portable_json_restores_sources_setup_order_outputs_and_view_on_another_pc(self):
         value=self.populated();value['shared_work']=dict(enabled=True,path='/server/shared',libref='VDI')
-        artifact=graph.export(self.app,value);raw=self.app.resolve(artifact['path']).read_bytes();self.source.unlink();self.project.unlink()
+        raw=graph.export(self.app,value);self.source.unlink();self.project.unlink()
         second=self.root/'second';second.mkdir();shutil.copy2(ROOT/'pysas.py',second/'pysas.py');app=ui.Workbench(second)
         try:
             restored=graph.import_document(app,raw)
-            self.assertNotEqual(restored['id'],value['id']);self.assertEqual(restored['edges'],value['edges']);self.assertEqual(restored['viewport'],value['viewport']);self.assertEqual([n['name'] for n in restored['setup']],['Libraries','Parameters']);self.assertTrue(restored['nodes'][1]['consolidate_tables'])
+            self.assertEqual(restored['id'],value['id']);self.assertEqual(restored['edges'],value['edges']);self.assertEqual(restored['viewport'],value['viewport']);self.assertEqual([n['name'] for n in restored['setup']],['Libraries','Parameters']);self.assertTrue(restored['nodes'][1]['consolidate_tables'])
             compiled=ui_stream.compose(app,dict(restored,format=ui_stream.FORMAT,rows=[*graph.all_rows({**restored,'nodes':[]}),*restored['nodes'][0]['rows']]))['source']
             self.assertLess(compiled.index('libname vdi'),compiled.index('%put &ids.;'));self.assertIn('options user=VDI;',compiled)
             self.assertEqual(restored['nodes'][0]['rows'][1]['file']['sections'],['Extract'])
         finally:app.stream_jobs.close()
 
     def test_tampered_or_cyclic_import_is_atomic(self):
-        artifact=graph.export(self.app,self.populated());value=json.loads(self.app.resolve(artifact['path']).read_text());value['assets'][next(iter(value['assets']))]='AAAA'
+        value=json.loads(graph.export(self.app,self.populated()));value['assets'][next(iter(value['assets']))]='AAAA'
         before=list((self.app.tasks/'stream-sources').glob('*')) if (self.app.tasks/'stream-sources').exists() else []
         with self.assertRaises(ValueError):graph.import_document(self.app,json.dumps(value).encode())
         after=list((self.app.tasks/'stream-sources').glob('*')) if (self.app.tasks/'stream-sources').exists() else []
@@ -93,24 +98,24 @@ class TaskGraphTests(unittest.TestCase):
 
     def test_saved_data_roundtrip_remaps_new_graph_refs_and_preserves_existing_graphs(self):
         upload=self.app.upload({'target':['stream'],'name':['source.sas']},io.BytesIO(b'%put restored;'),14)
-        value=document();value['nodes']=[dict(id='A',name='A',x=0,y=0,rows=[dict(id='r',file=upload)])];graph.save(self.app,{'graph':value})
+        value=document();value['nodes']=[dict(id='A',name='A',x=0,y=0,rows=[dict(id='r',file=upload)])];seed_legacy_saved_graph(self.app,value)
         archive,_=self.app.backup()
         with archive:raw=archive.read()
         result=self.app.backup(io.BytesIO(raw),len(raw));self.assertEqual(result['graphs'],1)
-        copies=graph.listing(self.app);self.assertEqual(len(copies),2);other=next(item for item in copies if item['id']!='example');restored=graph.load(self.app,other['id'])['graph'];ref=restored['nodes'][0]['rows'][0]['file']
+        copies=list((self.app.settings/'graphs').glob('*.json'));self.assertEqual(len(copies),2);other=next(path for path in copies if path.stem!='example');restored=graph.import_document(self.app,other.read_bytes());ref=restored['nodes'][0]['rows'][0]['file']
         self.assertNotEqual(ref['path'],upload['path']);self.assertEqual(self.app.resolve(ref['path']).read_bytes(),b'%put restored;')
 
     def test_saved_graph_larger_than_old_two_mb_limit_survives_config_backup(self):
         value=document();value['nodes']=[dict(id='A',name='A',x=0,y=0,rows=[source(str(i),'%put x;\n'*90000) for i in range(3)])]
-        graph.save(self.app,{'graph':value});archive,_=self.app.backup(configs_only=True)
+        seed_legacy_saved_graph(self.app,value);archive,_=self.app.backup(configs_only=True)
         with archive:raw=archive.read()
         self.assertEqual(self.app.backup(io.BytesIO(raw),len(raw))['graphs'],1)
 
     def test_legacy_graph_opens_as_a_new_draft_without_overwriting_legacy_or_executing(self):
         legacy=dict(format='pysas-graph-1',id='old',name='Old graph',workers=10,connection=str(self.project),setup=[],nodes=[dict(id='A',name='Extract',source=dict(type='egp',path=str(self.project),program_id='A'),x=50,y=60)],edges=[])
-        old=ui_graph.save(self.app,{'graph':legacy});loaded=graph.load(self.app,'old');self.assertTrue(loaded['legacy']);self.assertIsNone(loaded['revision']);self.assertNotEqual(loaded['graph']['id'],'old')
-        self.assertEqual(loaded['graph']['nodes'][0]['rows'][0]['source_kind'],'egp');self.assertEqual(loaded['graph']['nodes'][0]['rows'][0]['programs'][0]['file']['has_code'],True)
-        graph.save(self.app,{'graph':loaded['graph']});self.assertEqual(ui_graph.load(self.app,'old')['revision'],old['revision'])
+        old=ui_graph.save(self.app,{'graph':legacy});loaded=graph.import_document(self.app,self.app.resolve(old['path']).read_bytes());self.assertNotEqual(loaded['id'],'old')
+        self.assertEqual(loaded['nodes'][0]['rows'][0]['source_kind'],'egp');self.assertEqual(loaded['nodes'][0]['rows'][0]['programs'][0]['file']['has_code'],True)
+        self.assertEqual(ui_graph.load(self.app,'old')['revision'],old['revision'])
 
 
 if __name__=='__main__':unittest.main()

@@ -25,7 +25,28 @@ function badge(status, override) { const label = {PARTIAL:"Partial snapshot",CAN
 function empty(title, text) { return `<div class="empty"><span class="empty-icon" aria-hidden="true">◇</span><strong>${esc(title)}</strong><p>${esc(text)}</p></div>`; }
 function readOnlyTable(headers,rows,label){return table(headers,rows).replace('<div class="table-wrap">',`<div class="table-wrap" tabindex="0" role="region" aria-label="${esc(label)}">`);}
 function table(headers, rows) { return `<div class="table-wrap"><table><thead><tr>${headers.map(h=>`<th>${h}</th>`).join("")}</tr></thead><tbody>${rows.join("")}</tbody></table></div>`; }
-async function api(path, data) { const response = await fetch(path, data === undefined ? {} : {method:"POST",headers:{"Content-Type":"application/json","X-PySAS-Token":state?.token || ""},body:JSON.stringify(data)}); const result = await response.json(); if (!response.ok) throw new Error(result.error || "Request failed"); return result; }
+async function api(path, data, {asFile=false}={}) { const response = await fetch(path, data === undefined ? {} : {method:"POST",headers:{"Content-Type":"application/json","X-PySAS-Token":state?.token || ""},body:JSON.stringify(data)}); if(response.ok&&asFile)return response.blob(); const result = await response.json(); if (!response.ok) throw new Error(result.error || "Request failed"); return result; }
+async function saveGraphFile(graph,{portable=false,current=()=>true}={}) {
+  const stem=graph.name.trim().replace(/[^\p{L}\p{N} _-]/gu,'_').slice(0,80).trim()||'graph';
+  const name=stem+(portable?'.portable.graph.json':'.graph.json');
+  let handle;
+  if(typeof window.showSaveFilePicker==='function'){
+    try{handle=await window.showSaveFilePicker({suggestedName:name,types:[{description:'PySAS graph JSON',accept:{'application/json':['.json']}}]});}
+    catch(e){if(e.name==='AbortError')return null;if(!['SecurityError','NotSupportedError'].includes(e.name))throw e;}
+  }
+  if(!current())return null;
+  const blob=portable?await api('/api/task-graph-export',{graph},{asFile:true}):new Blob([JSON.stringify(graph,null,2)+'\n'],{type:'application/json'});
+  if(!current())return null;
+  if(handle){
+    const file=await handle.createWritable();
+    try{await file.write(blob);await file.close();}catch(e){await file.abort().catch(()=>{});throw e;}
+    return {name:handle.name,download:false};
+  }
+  const url=URL.createObjectURL(blob),link=document.createElement('a');
+  link.href=url;link.download=name;link.hidden=true;document.body.append(link);link.click();link.remove();
+  setTimeout(()=>URL.revokeObjectURL(url),30_000);
+  return {name,download:true};
+}
 function error(message) { $("error").textContent = message; $("error").hidden = !message; }
 function navigate(next) { if(next==="history")next="overview"; if($("details-dialog").open)closeInspector(true); if(next==="scheduler"){next="runner";$("run-mode").value="multiple";} page = titles[next] ? next : "overview"; document.querySelectorAll(".page").forEach(p=>p.hidden = p.id !== `page-${page}`); document.querySelectorAll(".nav").forEach(n=>{n.classList.toggle("active", n.dataset.page===page); if(n.dataset.page===page)n.setAttribute("aria-current","page");else n.removeAttribute("aria-current");}); document.body?.classList.toggle("graph-page",page==="graph");$("page-title").textContent=titles[page]; history.replaceState(null,"",`#${page}`); runFlow(); render(); if(state)globalThis.PySASGraph?.update(state,page);globalThis.PySASStream?.update(state,page); }
 function fillSelect(select, values) { const signature = JSON.stringify(values); if (select.dataset.signature === signature) return; const current=select.value, first=select.options[0]?.textContent || "Select a file"; select.innerHTML=`<option value="">${esc(first)}</option>` + values.map(v=>`<option value="${esc(v)}">${esc(v)}</option>`).join(""); if(values.includes(current))select.value=current; select.dataset.signature=signature; }
@@ -144,13 +165,20 @@ async function showProject(id,updating=false,version=null,switching=false){
 }
 $('inspector-version').addEventListener('change',async()=>{const value=$('inspector-version').value,colon=value.indexOf(':'),kind=value.slice(0,colon),key=value.slice(colon+1);if(selectedProjectId)await showProject(selectedProjectId,false,key,true);else if(kind==='command')await showCommand(key,false,true);else await showPath(key,false,true);});
 document.addEventListener('click',async event=>{
-  const button=event.target.closest('button');if(!button||!button.matches('[data-project-inspect],[data-project-version],[data-project-copy],[data-project-update],[data-stop-preparation],[data-run-again],[data-continue-schedule]'))return;const row=button.closest('tr'),status=row?.querySelector('.project-action-status');
+  const button=event.target.closest('button');if(!button||!button.matches('[data-project-inspect],[data-project-version],[data-project-copy],[data-project-update],[data-stop-preparation],[data-run-again],[data-continue-schedule],[data-continue-graph]'))return;const row=button.closest('tr'),status=row?.querySelector('.project-action-status');
   try{
     if(button.dataset.projectInspect){await showProject(button.dataset.projectInspect);return;}
     if(button.dataset.projectVersion){await showProject(selectedProjectId,false,button.dataset.projectVersion);return;}
     if(button.dataset.projectCopy){button.disabled=true;if(status)status.textContent='Copying latest bundle…';await api('/api/project-copy',{id:button.dataset.projectCopy});if(status)status.textContent='Latest bundle copied.';return;}
     if(button.dataset.projectUpdate){button.disabled=true;if(status)status.textContent='Preparing updated bundle…';await startRun({id:button.dataset.projectUpdate},{endpoint:'/api/project-update',overview:false,action:'bundle-pack',name:'Update bundle'});return;}
     if(button.dataset.stopPreparation){await api('/api/stop',{id:button.dataset.stopPreparation});await refresh();return;}
+    if(button.dataset.continueGraph){
+      button.disabled=true;
+      await startRun({path:button.dataset.continueGraph,mode:'graph-continue'},
+        {endpoint:'/api/rerun',name:inspectorDetail?.name,action:'task-graph',overview:page!=='graph'});
+      if(page==='graph'&&$('details-dialog').open)closeInspector(true);
+      return;
+    }
     if(button.hasAttribute('data-run-again')||button.hasAttribute('data-continue-schedule')){const command=state.commands.find(c=>c.id===inspectorDetail?.command_id)||inspectorDetail?.command,data={command:inspectorDetail?.command_id,path:inspectorDetail?.folder_path,mode:button.hasAttribute('data-continue-schedule')?'continue':'again'};await startRun(data,{endpoint:'/api/rerun',name:inspectorDetail?.name,action:data.mode==='continue'?'continue':command?.action||'stream'});return;}
   }catch(e){if(status)status.textContent=e.message;else error(e.message);}finally{if(button.isConnected)button.disabled=false;}
 });
@@ -252,6 +280,8 @@ async function applyInspector(detail,updating){
   let executionControls=task&&active(task)&&task.can_cancel_file!==false&&command?`<button class="secondary" data-cancel-command="${esc(command.id)}" data-cancel-key="${esc(task.key)}">Stop file</button>`:scheduleStopControl(command)||(command?.action==="watch"&&active(command)?`<button class="secondary" data-watcher-stop ${command.status==="STOPPING"?"disabled":""}>Stop after current files</button>`:"");
   if(command&&!active(command)&&['run','stream','schedule','continue','task-graph'].includes(command.action)&&(detail.whole_run||(!detail.self_task&&selectedCommand)))executionControls+='<button class="secondary" data-keytip="R" data-run-again>Run again</button>';
   if(command&&!active(command)&&['schedule','continue'].includes(command.action)&&!['SUCCESS','UNKNOWN'].includes(command.status)&&detail.whole_run)executionControls+='<button class="secondary" data-keytip="C" data-continue-schedule>Continue schedule</button>';
+  if(detail.graph_continue)executionControls+=`<button class="secondary" data-keytip="C" data-continue-graph="${esc(detail.graph_continue)}" title="Keep successful results and rerun the unfinished cards">Continue graph</button>`;
+  if(detail.graph_previous)executionControls+=`<button class="secondary" data-path="${esc(detail.graph_previous)}">Previous attempt</button>`;
   putMarkup("inspector-execution-controls",executionControls);
   $("rename-run").querySelectorAll("button,input").forEach(b=>b.disabled=!(detail.can_rename||detail.whole_run));
   $("open-run-folder").disabled=!state.windows||!detail.folder_path;
@@ -773,4 +803,4 @@ function showMigration(job){$("migration-status").textContent=job.message+(job.s
 $("import-legacy-runs").addEventListener("click",async()=>{try{showMigration(await api("/api/import-legacy-runs",{}));}catch(e){$("migration-status").textContent=e.message;}});
 setInterval(async()=>{if(!migrationRunning||migrationPolling)return;migrationPolling=true;try{showMigration(await api("/api/data-migration"));if(!migrationRunning)await refresh(true);}catch(e){$("migration-status").textContent=e.message;}finally{migrationPolling=false;}},1000);
 
-globalThis.PySASGraphHost={request:api,navigate,startRun,refresh,inspect:showCommand,inspectPath:showPath,fileActions,timer,badge,expectedText};
+globalThis.PySASGraphHost={request:api,navigate,startRun,refresh,inspect:showCommand,inspectPath:showPath,saveGraphFile,timer,badge,expectedText};

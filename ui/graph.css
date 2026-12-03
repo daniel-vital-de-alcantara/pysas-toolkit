@@ -26,6 +26,7 @@ body.graph-page main>#notice{top:auto;bottom:78px;right:auto;max-width:min(480px
 .taskgraph-source-summary{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px;color:#607c8e}
 .taskgraph-node-status{font-size:10px;font-weight:600;color:#a27530;margin-top:auto}.taskgraph-node-status.ready{color:#2f805d}
 .taskgraph-node-footer{display:flex;align-items:center;justify-content:space-between;gap:8px;height:35px;padding:0 14px;border-top:1px solid #e5edf2;background:#f8fbfd;border-radius:0 0 9px 9px;font-size:10px;color:#718797}
+.taskgraph-node-footer>span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .taskgraph-node-footer button{background:none;border:0;color:var(--accent);padding:5px 0;font-size:10px;font-weight:600}
 .taskgraph-port{position:absolute;top:68px;width:21px;height:21px;padding:0;border-radius:50%;border:3px solid #fff;background:#99b9ce;box-shadow:0 0 0 1px #8bafc5;z-index:2;cursor:crosshair}
 .taskgraph-port:hover,.taskgraph-port:focus-visible{background:var(--accent);box-shadow:0 0 0 4px #007dc32b}.input-port{left:-11px}.output-port{right:-11px;background:var(--accent);box-shadow:0 0 0 1px var(--accent)}
@@ -40,7 +41,7 @@ body.graph-page main>#notice{top:auto;bottom:78px;right:auto;max-width:min(480px
 .taskgraph-project-icon{font-size:23px;color:var(--accent)}
 #graph-file-menu>summary{list-style:none;cursor:pointer;padding:10px;font-size:11px;font-weight:600;color:#57768c;border-left:1px solid var(--line)}#graph-file-menu>summary::-webkit-details-marker{display:none}
 .taskgraph-file-panel{position:absolute;top:58px;left:0;width:320px;max-width:calc(100vw - var(--graph-nav-width) - 32px);max-height:calc(100dvh - 100px);overflow:auto;background:#fff;border:1px solid #cbdce7;border-radius:10px;padding:16px;box-shadow:0 15px 45px #163e6325}
-.taskgraph-file-actions{display:grid;grid-template-columns:1fr 1fr;gap:8px}.taskgraph-file-panel button{font-size:12px;padding:8px 10px;min-height:34px}.taskgraph-file-panel label{display:grid;gap:6px;font-size:12px;margin:16px 0 8px}.taskgraph-file-panel p{font-size:11px;margin:10px 0 0}.taskgraph-file-panel #graph-saved-actions{font-size:11px;margin-top:12px}
+.taskgraph-file-actions{display:grid;grid-template-columns:1fr 1fr;gap:8px}.taskgraph-file-panel button{font-size:12px;padding:8px 10px;min-height:34px}.taskgraph-file-panel p{font-size:11px;margin:10px 0 0}
 .taskgraph-actions{display:flex;gap:5px;padding:6px;flex-wrap:wrap;align-items:center}.taskgraph-actions button{padding:8px 11px;min-height:36px;font-size:12px;white-space:nowrap}.taskgraph-actions .is-active{background:#dceefb;border-color:var(--accent)}
 .taskgraph-setup-strip{position:absolute;top:88px;left:16px;right:16px;z-index:4;max-width:100%;padding:11px 14px;border:1px dashed #a8c4d8;border-radius:10px;background:#edf5fbeF;backdrop-filter:blur(8px)}
 .taskgraph-setup-heading{display:flex;align-items:center;gap:16px;margin-bottom:9px}.taskgraph-setup-heading>button{border:0;background:transparent;color:#426880;font-size:11px;font-weight:650;display:flex;align-items:center;gap:8px;padding:0}.taskgraph-setup-heading>small{font-size:10px;color:#6a8598}.taskgraph-setup-heading #graph-setup-count{background:#dcebf5;border-radius:4px;padding:2px 5px}
@@ -103,7 +104,7 @@ body.graph-page main>#notice{top:auto;bottom:78px;right:auto;max-width:min(480px
 .taskgraph-group{border-color:#7daac9;background:#f9fcff;box-shadow:0 4px 14px #20557518}
 .taskgraph-group .taskgraph-node-main>small{color:#377aa7}
 .taskgraph-group .taskgraph-node-footer{background:#edf5fb;border-top-color:#d1e3f0}
-.taskgraph-node-footer>div{display:flex;gap:10px;align-items:center}
+.taskgraph-node-footer>div{display:flex;flex-shrink:0;gap:10px;align-items:center}
 .taskgraph-group-panel{padding:13px;border:1px solid #c9deed;border-radius:7px;background:#f1f7fc;margin:12px 0 18px}
 .taskgraph-group-panel>button{width:100%;font-size:12px;min-height:36px}
 .taskgraph-group-panel>small{display:block;font-size:10px;color:#7690a3;line-height:1.5;margin-top:10px}

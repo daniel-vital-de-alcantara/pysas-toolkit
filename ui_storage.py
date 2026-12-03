@@ -122,8 +122,11 @@ def protected_runs(app, exclude=None):
         # UNKNOWN may be an unmonitored worker after a crash; do not delete its output.
         held = any(j['status']=='WORKING' and j['scope']=='command' and Path(j['path_source']).name==c['id'] for j in app.exports.jobs.values())
         if c.get('status') in ACTIVE | {'UNKNOWN'} or held:
-            if c.get('action') in {'schedule', 'continue', 'stream'}:
+            if c.get('action') in {'schedule', 'continue', 'stream', 'task-graph'}:
                 folder = app.run_folder(c.get('path') or c.get('resume_path'))
+                if folder: protected.add(folder)
+            if c.get('preparing') and c.get('graph_snapshot_from'):
+                folder = app.run_folder(c['graph_snapshot_from'])
                 if folder: protected.add(folder)
             for t in c.get('tasks', {}).values():
                 if t.get('status') in ACTIVE | {'UNKNOWN'} or held:
@@ -143,7 +146,7 @@ def cleanup_plan(app, mode):
         if folder: statuses[folder] = c.get('status')
         for t in c.get('tasks', {}).values():
             folder = app.run_folder(t.get('path'))
-            if folder and c.get('action') not in {'schedule', 'continue'}: statuses[folder] = t.get('status')
+            if folder and c.get('action') not in {'schedule', 'continue', 'task-graph'}: statuses[folder] = t.get('status')
     folders = sorted(p for p, status in statuses.items() if p and p.is_dir() and p not in protected and status in wanted)
     unlocked = []
     for folder in folders:

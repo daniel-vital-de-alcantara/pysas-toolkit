@@ -40,7 +40,7 @@ import ui_storage
 import windows_clipboard
 from ui_support import KeepAwake, receive_upload, UPLOAD_LIMIT, launch_app_window
 
-VERSION = "0.4.0-preview.43"
+VERSION = "0.4.0-preview.44"
 APP_DIR = Path(__file__).resolve().parent
 ACTIVE = {"RUNNING", "STOPPING"}
 TEXT_SUFFIXES = {".sas", ".log", ".txt", ".csv", ".tsv", ".json", ".html", ".htm", ".xml"}
@@ -508,7 +508,7 @@ class Workbench:
             args.append("--recursive")
         return action, args
 
-    def launch(self, data, *, stream_prepared=None, graph_prepared=None, reserved_id=None):
+    def launch(self, data, *, stream_prepared=None, graph_prepared=None, reserved_id=None, graph_continuation=None):
         data = dict(data)
         if data.get('action')=='task-graph' and graph_prepared is None:
             if not reserved_id:return self.launches.start(data)
@@ -516,7 +516,8 @@ class Workbench:
             if self.launches.cancelled(reserved_id):raise InterruptedError('Cancelled before submission.')
             # EGP program extraction owns its short upload reservation. Do not
             # hold that non-reentrant lock while calling the source refresher.
-            graph_inputs=ui_task_graph.execution_document(self,data.get('graph'),data.get('task_id'),task_ids=data.get('task_ids'),graph_path=data.get('graph_path'))
+            if not graph_continuation:
+                graph_inputs=ui_task_graph.execution_document(self,data.get('graph'),data.get('task_id'),task_ids=data.get('task_ids'),graph_path=data.get('graph_path'))
             with self.upload_lock:
                 with self.lock:
                     if self.storage_busy:raise ValueError('Wait for the saved-data operation to finish.')
@@ -525,9 +526,13 @@ class Workbench:
                     graph_started=self.commands.get(reserved_id,{}).get('started',time.time())
                 prepared=None
                 try:
-                    prepared=ui_task_graph.prepare(self,data.get('graph'),data.get('task_id'),task_ids=data.get('task_ids'),graph_path=data.get('graph_path'),
-                        cancelled=(lambda:self.launches.cancelled(reserved_id)) if reserved_id else lambda:False,
-                        progress=(lambda text:self.launches.progress(reserved_id,text)) if reserved_id else lambda text:None,started=graph_started,prepared_graph=graph_inputs)
+                    cancelled=lambda:self.launches.cancelled(reserved_id)
+                    progress=lambda text:self.launches.progress(reserved_id,text)
+                    if graph_continuation:
+                        prepared=ui_task_graph.prepare_continuation(self,graph_continuation,graph_started,cancelled,progress)
+                    else:
+                        prepared=ui_task_graph.prepare(self,data.get('graph'),data.get('task_id'),task_ids=data.get('task_ids'),graph_path=data.get('graph_path'),
+                            cancelled=cancelled,progress=progress,started=graph_started,prepared_graph=graph_inputs)
                     return self.launch(data,graph_prepared=prepared,reserved_id=reserved_id)
                 except BaseException:
                     if prepared and not any(c.get('path')==self.relative(prepared[0]) for c in self.commands.values()):shutil.rmtree(prepared[0])
@@ -592,9 +597,9 @@ class Workbench:
                 raise ValueError("This graph is already running. Stop it or wait for it to finish.")
             if task_graph:
                 graph_folder, graph_document, graph_manifest = graph_prepared
-                graph_scope = ui_task_graph.selection_ids(data.get('task_id'), data.get('task_ids'))
-                graph_path = ui_task_graph.path_ids(data.get('graph_path'))
-                task_paths = [task['node_path'] for task in graph_manifest['tasks'] if task.get('kind') != 'graph']
+                graph_scope = graph_manifest.get('selected_task_ids')
+                graph_path = graph_manifest.get('graph_path', [])
+                task_paths = [task['node_path'] for task in graph_manifest['tasks'] if task.get('kind') != 'graph' and 'reused_elapsed' not in task]
                 if ui_task_graph.conflicts(self.commands.values(), graph_document['id'], graph_scope, reserved_id,
                                            graph_path=graph_path, task_paths=task_paths):
                     raise ValueError('One of these tasks is already running, preparing, or queued in another run.')
@@ -634,8 +639,15 @@ class Workbench:
                     path=item["path"], started=item["started"], estimate=stream_estimate, can_cancel_file=True)
             if task_graph:
                 item.update(path=self.relative(graph_folder),run_log=self.relative(graph_folder/'run.log'))
+                for field in ('graph_snapshot_from', 'graph_card_scope', 'elapsed_base', 'parts'):
+                    if field in reserved:item[field]=reserved[field]
                 for task in graph_manifest['tasks']:
-                    item['tasks'][task['task_id']]={**task,'key':task['task_id'],'name':task['program'],'kind':task.get('kind','task'),'status':'PENDING','started':None,'elapsed':0,'path':self.relative(graph_folder/task['path']),'can_cancel_file':True}
+                    reused='reused_elapsed' in task
+                    item['tasks'][task['task_id']]={**task,'key':task['task_id'],'name':task['program'],'kind':task.get('kind','task'),
+                        'status':'SUCCESS' if reused else 'PENDING','started':None,'elapsed':task.get('reused_elapsed',0),
+                        'path':self.relative(graph_folder/task['path']),'can_cancel_file':not reused}
+                    if task.get('parent_id')==graph_manifest.get('root_parent'):
+                        item['tasks'][task['task_id']]['parent_id']=None
             if action == "continue":
                 previous = self.input_path(data["run_dir"])
                 item["resume_path"] = self.relative(previous)
@@ -777,7 +789,7 @@ class Workbench:
             item.update(path=self.relative(event["path"]), stream_status=event["status"], message=event["message"], elapsed=event["elapsed"])
             item["run_log"] = self.relative(Path(event["path"]) / "run.log")
         elif kind=='graph-result':
-            item.update(path=self.relative(event['path']),graph_status=event['status'],message=event['message'],elapsed=event['elapsed'])
+            item.update(path=self.relative(event['path']),graph_status=event['status'],message=event['message'],graph_elapsed=event['elapsed'],elapsed=event['elapsed'])
             item['run_log']=self.relative(Path(event['path'])/'run.log')
         elif kind == "bundle-result":
             item["bundle_result"] = event["result"]
@@ -922,7 +934,7 @@ class Workbench:
             item = self.commands[identifier]
             item["finished"] = time.time()
             item["updated"] = item["finished"]
-            item["elapsed"] = item.get("schedule_elapsed", item.get("elapsed_base", 0) + item["finished"] - item["started"])
+            item["elapsed"] = item.get("schedule_elapsed", item.get("graph_elapsed", item.get("elapsed_base", 0) + item["finished"] - item["started"]))
             item["exit_code"] = rc
             if rc == 0 and item["action"].startswith("bundle-") and item.get("artifact"):
                 source = within(Path(item["code_root"]), item["artifact"])
@@ -1363,7 +1375,7 @@ class Workbench:
             # Derive task folders from this schedule, including restored/moved runs.
             definition=graph_definitions.get(task['task_id'],{})
             candidate = path/definition['path'] if definition.get('path') else path/'tasks'/safe_name(task['task_id'])
-            if definition:task.update({key:definition[key] for key in ('kind','parent_id','node_path','label_path','depends_on') if key in definition})
+            if definition:task.update({key:definition[key] for key in ('kind','parent_id','node_path','label_path','depends_on','reused_elapsed') if key in definition})
             if not candidate.resolve().is_relative_to(path):raise ValueError('Task folder is outside this graph run.')
             if candidate.is_dir(): task['path'] = self.relative(candidate)
             try:
@@ -1413,7 +1425,13 @@ class Workbench:
                 files.append(dict(path=self.relative(self.storage/(owner['id']+'.txt')),name='Command console',is_log=True,log_label='Command console',severity='unknown'))
         run, project = self.run_folder(relative), self.extracted_project(relative)
         if owner and run == path: name = read_json(path/'run-display.json',{}).get('name') or owner['name']
+        previous = ''
+        if run == path and graph_plan.get('mode') == 'continue':
+            prior = (owner or {}).get('graph_snapshot_from') or graph_plan.get('continued_from')
+            if self.run_folder(prior) and self.resolve(prior).is_dir(): previous = prior
         return dict(command_id=owner["id"] if owner else None, command=self.inspector_command(owner), self_task=self_task, files=files,tasks=tasks,listing_limited=limited,name=name,status=status,whole_run=run==path,
+                    graph_continue=self.relative(path) if run and ui_task_graph.can_continue(path, status) else '',
+                    graph_previous=previous,
                     folder_path=self.relative(path) if run or project else '', can_rename=bool(run),
                     export_scope='project' if project else ('run' if run==path else 'task') if run else None,
                     export_path=self.relative(project or path) if project or run else '')
@@ -1515,8 +1533,6 @@ class Handler(BaseHTTPRequestHandler):
             elif url.path == "/api/task-graph-manual":
                 manual=APP_DIR/"docs"/"graph-json-manual.md"
                 self.send_response(200);self.send_header("Content-Type","text/markdown; charset=utf-8");self.send_header("Content-Disposition","attachment; filename=PySAS-Graph-JSON-Manual.md");self.send_header("Content-Length",str(manual.stat().st_size));self.end_headers();self.wfile.write(manual.read_bytes())
-            elif url.path == "/api/task-graphs":
-                self.respond(ui_task_graph.load(self.server.app, value('id')) if value('id') else {'graphs': ui_task_graph.listing(self.server.app)})
             elif url.path == "/api/project-details":
                 self.respond(ui_projects.detail(self.server.app, value("id"), value("version") or None))
             elif url.path == "/api/stream-job":
@@ -1652,7 +1668,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             limit = 2 * 1024 * 1024 + 4096 if url.path in {"/api/graphs", "/api/graph-validate", "/api/graph-run"} else 1024 * 1024
             if url.path.startswith('/api/stream-') or url.path == '/api/submit': limit = 20 * 1024**2
-            if url.path.startswith('/api/task-graph'): limit = ui_task_graph.STORED_LIMIT
+            if url.path.startswith('/api/task-graph'): limit = ui_task_graph.REQUEST_LIMIT
             if length < 0 or length > limit:
                 raise ValueError("Request is too large.")
             data = json.loads(self.rfile.read(length))
@@ -1667,12 +1683,11 @@ class Handler(BaseHTTPRequestHandler):
                 threading.Thread(target=self.server.request_close, daemon=True).start()
             elif self.path == "/api/graphs":
                 self.respond(ui_graph.save(self.server.app, data))
-            elif self.path == '/api/task-graphs':
-                self.respond(ui_task_graph.save(self.server.app, data))
             elif self.path == '/api/task-graph-refresh':
                 self.respond({"graph":ui_task_graph.refresh(self.server.app,data.get("graph"))})
             elif self.path == '/api/task-graph-export':
-                self.respond(ui_task_graph.export(self.server.app, data.get('graph')))
+                self.respond(ui_task_graph.export(self.server.app, data.get('graph')),
+                             content_type='application/json; charset=utf-8')
             elif self.path == '/api/task-graph-check':
                 graph = ui_task_graph.validate(data.get('graph'))
                 levels=list(ui_task_graph.levels(graph))

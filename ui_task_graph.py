@@ -13,14 +13,13 @@ import shutil
 import time
 
 import egp_extract
-import ui_graph
 import ui_stream
 
 FORMAT = 'pysas-task-graph-2'
 AUTHORING_FORMAT = 'pysas-task-graph-authoring-2'
 FORMATS = {FORMAT, 'pysas-task-graph-1'}
 AUTHORING_FORMATS = {AUTHORING_FORMAT, 'pysas-task-graph-authoring-1'}
-STORED_LIMIT = 20 * 1024**2
+REQUEST_LIMIT = 20 * 1024**2
 MAX_DEPTH = 8
 MAX_CARDS = 1000
 ACTIVE_TASK_STATES = {'PENDING', 'RUNNING', 'CANCELLING'}
@@ -195,55 +194,11 @@ def migrate(app, value):
     return hydrate(app, validate(graph))
 
 
-def load(app, key):
-    path = ui_graph.graph_path(app, key); raw = path.read_bytes()
-    if len(raw) > STORED_LIMIT: raise ValueError('Saved graph exceeds 20 MB.')
-    value = json.loads(raw.decode('utf-8-sig'))
-    if value.get('format') == 'pysas-graph-1':
-        return dict(graph=migrate(app, value), revision=None, path='', legacy=True)
-    return dict(graph=hydrate(app, validate(value)), revision=hashlib.sha256(raw).hexdigest(), path=app.relative(path))
-
-
-def listing(app):
-    folder = app.settings / 'graphs'
-    if not folder.is_dir(): return []
-    items = []
-    for path in folder.glob('*.json'):
-        try:
-            if path.is_symlink() or path.stat().st_size > STORED_LIMIT: continue
-            graph = validate_saved(json.loads(path.read_text(encoding='utf-8-sig')))
-            items.append(dict(id=path.stem, name=graph['name'], nodes=len(graph['nodes']), legacy=graph['format'] != FORMAT, updated=path.stat().st_mtime))
-        except (OSError, ValueError, TypeError): continue
-    return sorted(items, key=lambda i:i['updated'], reverse=True)[:500]
-
-
-def save(app, data):
-    graph = validate(data.get('graph')); raw = json.dumps(graph, ensure_ascii=False, indent=2).encode('utf-8')
-    if len(raw) > STORED_LIMIT: raise ValueError('Saved graph exceeds 20 MB.')
-    path = ui_graph.graph_path(app, graph['id'])
-    with app.lock:
-        if app.storage_busy: raise ValueError('Wait for the saved-data operation to finish.')
-        if path.exists() and data.get('revision') != hashlib.sha256(path.read_bytes()).hexdigest():
-            raise ValueError('This graph changed in another window. Reload it before saving.')
-        from pysas_ui import atomic_json
-        atomic_json(path, graph)
-    return dict(graph=graph, revision=hashlib.sha256(path.read_bytes()).hexdigest(), path=app.relative(path))
-
-
 def export(app, value):
     graph = validate(value)
     raw = json.dumps(ui_stream.portable(graph, assets(app, graph)), ensure_ascii=False, indent=2).encode('utf-8')
     if len(raw) > ui_stream.JSON_LIMIT: raise ValueError('Portable graph JSON exceeds 128 MB.')
-    with app.upload_lock:
-        with app.lock:
-            if app.storage_busy: raise ValueError('Wait for the saved-data operation to finish.')
-            app.uploading = True
-        try:
-            folder = app.storage / 'artifacts' / uuid.uuid4().hex; folder.mkdir(parents=True)
-            name = re.sub(r'[^a-zA-Z0-9_-]', '_', graph['name'])[:80] or 'graph'
-            target = folder / (name + '.graph.json'); target.write_bytes(raw)
-        finally: app.uploading = False
-    return dict(path=app.relative(target), bytes=len(raw))
+    return raw
 
 
 def import_document(app, raw):
@@ -252,7 +207,7 @@ def import_document(app, raw):
     if not isinstance(value, dict): raise ValueError('Choose a PySAS graph JSON.')
     if value.get('format') in AUTHORING_FORMATS: return authoring(app, value)
     if value.get('format') == 'pysas-graph-1': return migrate(app, value)
-    graph = validate(value); graph['id'] = uuid.uuid4().hex
+    graph = validate(value)
     if 'assets' in value: ui_stream.import_assets(app, asset_refs(graph), value['assets'])
     return hydrate(app, graph)
 
@@ -460,7 +415,7 @@ def prepare(app, value, task_id=None, cancelled=lambda:False, progress=lambda te
     if ids is not None and set(ids)!={n['id'] for n in graph_at(graph,path)['nodes']}:raise ValueError('Prepared tasks do not match the selected tasks.')
     raw_assets=assets(app,graph)
     timing_cache=dict(records=ui_stream.stream_history(app),samples=app.timing_samples())
-    folder = app.tasks/'schedules'/(datetime.now().strftime('%Y%m%d_%H%M%S')+'__graph_'+uuid.uuid4().hex[:8]);folder.mkdir(parents=True)
+    folder = run_directory(app)
     try:
         manifest=dict(name=graph['name'],graph_id=graph['id'],started=started,workers=graph['workers'],mode='task' if task_id is not None else 'selection' if ids is not None else 'subgraph' if path else 'graph',
                       graph_path=path,selected_task_ids=ids,external_prerequisites=scope_omissions(validate(value),ids,path),tasks=[])
@@ -501,15 +456,171 @@ def prepare(app, value, task_id=None, cancelled=lambda:False, progress=lambda te
         portable=json.dumps(ui_stream.portable(graph,raw_assets),ensure_ascii=False,indent=2)
         if len(portable.encode('utf-8'))>ui_stream.JSON_LIMIT:raise ValueError('Portable graph JSON exceeds 128 MB.')
         (folder/'task-graph.json').write_text(portable,encoding='utf-8')
+        if path or ids is not None:
+            (folder/'graph-definition.json').write_text(json.dumps(validate(value),ensure_ascii=False,indent=2),encoding='utf-8')
         (folder/'task-graph-plan.json').write_text(json.dumps(manifest,ensure_ascii=False,indent=2),encoding='utf-8')
         for definition,child,target in groups:
             descendants=[dict(t,path=(folder/t['path']).relative_to(target).as_posix()) for t in manifest['tasks'] if t['node_path'][:len(definition['node_path'])]==definition['node_path'] and t['task_id']!=definition['task_id']]
-            local=dict(name=definition['program'],graph_id=child['id'],workers=child['workers'],root_parent=definition['task_id'],tasks=descendants,mode='graph',started=None)
+            local=dict(name=definition['program'],graph_id=child['id'],workers=child['workers'],root_parent=definition['task_id'],tasks=descendants,mode='graph',started=None,graph_path=definition['node_path'])
             (target/'task-graph-plan.json').write_text(json.dumps(local,ensure_ascii=False,indent=2),encoding='utf-8')
             (target/'graph-definition.json').write_text(json.dumps(child,ensure_ascii=False,indent=2),encoding='utf-8')
         return folder,graph,manifest
     except BaseException:
         shutil.rmtree(folder);raise
+
+
+def run_directory(app):
+    folder = app.tasks / 'schedules' / (datetime.now().strftime('%Y%m%d_%H%M%S') + '__graph_' + uuid.uuid4().hex[:8])
+    folder.mkdir(parents=True)
+    return folder
+
+
+def saved_member(folder, relative):
+    path = folder / relative
+    resolved = path.resolve()
+    if resolved == folder or not resolved.is_relative_to(folder) or any(
+        parent.is_symlink() for parent in (path, *path.parents) if parent.is_relative_to(folder)
+    ):
+        raise ValueError('A graph snapshot contains a path outside its run folder.')
+    return resolved
+
+
+def saved_json(folder, name):
+    return json.loads(saved_member(folder, name).read_text(encoding='utf-8'))
+
+
+def can_continue(folder, status):
+    return status in {'FAILED', 'CANCELLED'} and all(
+        (folder / name).is_file() for name in ('graph-result.json', 'task-graph-plan.json')
+    )
+
+
+def continuation(app, relative, *, restart=False):
+    """Read the exact branch that ran, including the state of its finished children."""
+    root = app.run_folder(relative)
+    if not root or not (root / 'task-graph.json').is_file():
+        raise ValueError('Choose a saved graph run or a nested graph card.')
+    root = root.resolve()
+    previous = app.resolve(relative)
+    original = saved_json(root, 'task-graph-plan.json')
+    scope = path_ids(original.get('graph_path'))
+    workers = original['workers']
+    name = original['name']
+    if previous != root:
+        card = next((task for task in original['tasks'] if task.get('kind') == 'graph'
+                     and saved_member(root, task['path']) == previous), None)
+        if card is None: raise ValueError('Choose a nested graph card from this run.')
+        scope = path_ids(card['node_path'])
+        name = (' / '.join([name, *card['label_path']]))[:120]
+        for ancestor in original['tasks']:
+            if ancestor.get('kind') == 'graph' and scope[:len(ancestor['node_path'])] == ancestor['node_path']:
+                workers = min(workers, ancestor['workers'])
+    plan = saved_json(previous, 'task-graph-plan.json')
+    result = saved_json(previous, 'graph-result.json')
+    if result['status'] not in ({'FAILED', 'CANCELLED', 'SUCCESS'} if restart else {'FAILED', 'CANCELLED'}):
+        raise ValueError('Only a finished graph with an error or cancellation can be continued.')
+    records = {task['task_id']: task for task in result['tasks']}
+    for task in plan['tasks']:
+        if task.get('kind') == 'graph':
+            child = saved_json(saved_member(previous, task['path']), 'graph-result.json')
+            records.update((item['task_id'], item) for item in child['tasks'])
+
+    retained = set()
+    for task in reversed(plan['tasks']):
+        key = task['task_id']
+        if restart or records.get(key, {}).get('status') != 'SUCCESS': continue
+        if task.get('kind') == 'graph' and any(
+            child['task_id'] not in retained for child in plan['tasks'] if child.get('parent_id') == key
+        ): continue
+        retained.add(key)
+    with app.lock:
+        root_key = app.history_key(app.relative(root))
+        graph_id = next((c['graph_id'] for c in app.commands.values()
+                         if c.get('graph_id') and app.history_key(c.get('path')) == root_key), original['graph_id'])
+    return dict(root=root, previous=previous, plan=plan, scope=scope, graph_id=graph_id, name=name,
+                workers=workers, records=records, retained=retained, restart=restart,
+                elapsed=0 if restart else result['elapsed'], parts=1 if restart else result.get('parts', 1) + 1)
+
+
+def prepare_retry(app, before, target):
+    """Refresh reachable linked SAS files and keep the rest of the frozen stream inputs."""
+    document = ui_stream.validate(saved_json(before, 'stream-plan.json')['document'])
+    changes = []
+    for ref, suffix in ui_stream.asset_refs(document):
+        ref['path'] = str(saved_member(before, ref['path']))
+        if suffix != '.sas' or not ref.get('origin_path'): continue
+        try:
+            origin = app.input_path(ref['origin_path'])
+        except (ValueError, OSError):
+            continue
+        if not origin.is_file(): continue
+        fresh = ui_stream.describe(app, origin, ref['name'])
+        if fresh['sha256'] != ref['sha256']:
+            ref.update(fresh)
+            if ref['name'] not in changes: changes.append(ref['name'])
+    if changes:
+        _, _, estimate = ui_stream.prepare(app, document, destination=target)
+        return dict(estimate=estimate, refreshed_sources=changes)
+    target.mkdir(parents=True)
+    for name in ('source.sas', 'stream.json', 'stream-plan.json'):
+        shutil.copy2(saved_member(before, name), target / name)
+    for ref, _ in ui_stream.asset_refs(document):
+        path = saved_member(before, ref['path'])
+        output = target / path.relative_to(before)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, output)
+    return {}
+
+
+def prepare_continuation(app, prior, started, cancelled, progress):
+    """Keep successful artifacts and retry the remaining frozen submissions in a new folder."""
+    from ui_data import safe_files
+
+    source = prior['previous']
+    plan = dict(prior['plan'], name=prior['name'], graph_id=prior['graph_id'], graph_path=prior['scope'],
+                workers=prior['workers'], started=started, mode='restart' if prior['restart'] else 'continue',
+                elapsed_base=prior['elapsed'], parts=prior['parts'], continued_from='' if prior['restart'] else app.relative(source),
+                tasks=[])
+    folder = run_directory(app)
+    try:
+        shutil.copy2(saved_member(prior['root'], 'task-graph.json'), folder / 'task-graph.json')
+        if (source / 'graph-definition.json').is_file():
+            shutil.copy2(saved_member(source, 'graph-definition.json'), folder / 'graph-definition.json')
+        for index, task in enumerate(prior['plan']['tasks'], 1):
+            if cancelled(): raise InterruptedError('Cancelled before submission.')
+            definition = {key: value for key, value in task.items() if key not in {'reused_elapsed', 'elapsed_base', 'refreshed_sources'}}
+            plan['tasks'].append(definition)
+            key = task['task_id']
+            before = saved_member(source, task['path'])
+            target = saved_member(folder, task['path'])
+            previous = prior['records'].get(key, {})
+            elapsed = previous.get('elapsed') or 0
+            progress(f'Preparing card {index}/{len(prior["plan"]["tasks"])} · {task["program"]}')
+            if key in prior['retained']: definition['reused_elapsed'] = elapsed
+            if task.get('kind') == 'graph':
+                target.mkdir(parents=True)
+                if not prior['restart'] and key not in prior['retained']: definition['elapsed_base'] = elapsed
+                names = ['task-graph-plan.json', 'graph-definition.json']
+                if key in prior['retained']: names += ['run.log', 'run_summary.csv', 'graph-result.json', 'status.txt']
+                for name in names:
+                    shutil.copy2(saved_member(before, name), target / name)
+            elif key in prior['retained']:
+                if not all(saved_member(before, name).is_file() for name in ('run.log', 'stream-result.json', 'stream-plan.json', 'source.sas')):
+                    raise ValueError(f'{task["program"]}: the successful task’s saved files are missing. Restore its run folder before continuing.')
+                target.mkdir(parents=True)
+                for file in safe_files(before):
+                    if cancelled(): raise InterruptedError('Cancelled before submission.')
+                    if file.name == '_cancel.request': continue
+                    output = target / file.relative_to(before)
+                    output.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(file, output)
+            else:
+                definition.update(prepare_retry(app, before, target))
+        (folder / 'task-graph-plan.json').write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding='utf-8')
+        return folder, dict(id=plan['graph_id'], name=plan['name']), plan
+    except BaseException:
+        shutil.rmtree(folder)
+        raise
 
 
 def authoring(app, value):

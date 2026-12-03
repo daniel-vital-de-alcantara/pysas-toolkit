@@ -19,28 +19,38 @@ class Launches:
     def working(self):
         with self.app.lock:return bool(self.pending)
     def close(self):self.pool.shutdown(wait=True,cancel_futures=False)
-    def start(self,data):
+    def start(self,data,*,graph_continuation=None):
         if not isinstance(data,dict) or data.get('action') not in ACTIONS:raise ValueError('Choose a supported run or project action.')
         if data['action']=='stream' and not isinstance(data.get('stream'),dict):raise ValueError('Choose a Run stream definition.')
-        if data['action']=='task-graph' and not isinstance(data.get('graph'),dict):raise ValueError('Choose a task graph definition.')
+        if data['action']=='task-graph' and not graph_continuation and not isinstance(data.get('graph'),dict):raise ValueError('Choose a task graph definition.')
         if data['action'] in SAS_ACTIONS and os.name!='nt':raise ValueError('SAS execution requires Windows with Enterprise Guide.')
         request=json.loads(json.dumps(data));action=request['action']
         name=(request.get('stream',{}).get('name') if action=='stream' else request.get('display_name') or request.get('program') or request.get('workbook') or request.get('run_dir')) or action.replace('-',' ')
         if action=='task-graph':
             import ui_task_graph
-            scope = ui_task_graph.selection_ids(request.get('task_id'), request.get('task_ids'))
-            graph_path = ui_task_graph.path_ids(request.get('graph_path'))
-            level = ui_task_graph.graph_at(request['graph'], graph_path)
-            task_paths = ui_task_graph.selected_task_paths(level, graph_path, scope)
-            if scope is not None and set(scope) - {path[len(graph_path)] for path in task_paths}:
-                raise ValueError('Choose task cards to run.')
-            name = request.get('display_name') or ui_task_graph.run_name(request['graph'], request.get('task_id'), request.get('task_ids'), graph_path=graph_path)
+            if graph_continuation:
+                plan=graph_continuation['plan'];scope=plan.get('selected_task_ids');graph_path=graph_continuation['scope']
+                task_paths=[t['node_path'] for t in plan['tasks'] if t.get('kind')!='graph' and t['task_id'] not in graph_continuation['retained']]
+                graph_id=graph_continuation['graph_id'];name=request.get('display_name') or graph_continuation['name']
+            else:
+                scope = ui_task_graph.selection_ids(request.get('task_id'), request.get('task_ids'))
+                graph_path = ui_task_graph.path_ids(request.get('graph_path'))
+                level = ui_task_graph.graph_at(request['graph'], graph_path)
+                task_paths = ui_task_graph.selected_task_paths(level, graph_path, scope)
+                if scope is not None and set(scope) - {path[len(graph_path)] for path in task_paths}:
+                    raise ValueError('Choose task cards to run.')
+                graph_id=request['graph'].get('id')
+                name = request.get('display_name') or ui_task_graph.run_name(request['graph'], request.get('task_id'), request.get('task_ids'), graph_path=graph_path)
         key=uuid.uuid4().hex;started=time.time()
         item=dict(id=key,action=action,name=str(name),default_name=str(name),display_name=request.get('display_name',''),status='RUNNING',preparing=True,phase='Preparing run',started=started,finished=None,args=[],tasks={},message='Preparing run…',can_cancel_file=True)
         if action.startswith('bundle-'): item['code_root']=str(Path(request.get('code_root') or self.app.root).expanduser().resolve())
         if action=='task-graph':
-            item.update(graph_id=request['graph'].get('id'), graph_task_id=request.get('task_id'),
+            item.update(graph_id=graph_id, graph_task_id=request.get('task_id'),
                         graph_task_ids=scope, graph_run_path=graph_path, graph_preparing_paths=task_paths)
+            if graph_continuation:
+                item.update(graph_snapshot_from=self.app.relative(graph_continuation['previous']),
+                            graph_card_scope=plan.get('root_parent') is not None,
+                            elapsed_base=graph_continuation['elapsed'],parts=graph_continuation['parts'])
         item['tasks']['_preparing']=dict(key='_preparing',name=item['name'],kind='preparation',status='RUNNING',started=started,message='Preparing run…',can_cancel_file=False)
         with self.app.lock:
             if getattr(self.app,'closing',False):raise ValueError('PySAS is closing.')
@@ -51,6 +61,8 @@ class Launches:
             if action=='task-graph' and ui_task_graph.conflicts(self.app.commands.values(), item['graph_id'], scope,
                                                              graph_path=graph_path, task_paths=task_paths):
                 raise ValueError('One of these tasks is already running, preparing, or queued in another run.')
+            if graph_continuation and not graph_continuation['previous'].is_dir():
+                raise ValueError('The previous graph run folder is missing.')
             if action=='continue':
                 import ui_storage
                 previous=self.app.run_folder(request.get('run_dir'))
@@ -60,7 +72,7 @@ class Launches:
                     owner=next((c for c in sorted(self.app.commands.values(),key=lambda c:c['started'],reverse=True) if self.app.history_key(c.get('path'))==self.app.history_key(item['resume_path'])),None)
                     if owner:request['display_name']=owner.get('display_name') or owner['name'];item['name']=request['display_name'];item['tasks']['_preparing']['name']=item['name']
             self.pending[key]=threading.Event();self.app.commands[key]=item;self.app.save(item);response=json.loads(json.dumps(item))
-        self.pool.submit(self.prepare,key,request)
+        self.pool.submit(self.prepare,key,request,graph_continuation)
         return {'id':key,'command':response}
     def cancel(self,key):
         with self.app.lock:
@@ -78,7 +90,7 @@ class Launches:
             if item['status']!='RUNNING':return
             item['message']=message
             for task in item['tasks'].values():task['message']=message
-    def prepare(self,key,request):
+    def prepare(self,key,request,graph_continuation=None):
         app=self.app
         try:
             folder=app.storage/'artifacts'/key;folder.mkdir(parents=True,exist_ok=True)
@@ -94,13 +106,14 @@ class Launches:
                 request['stream']=ui_stream.refresh_document(app,request.get('stream'))
                 atomic_json(spec,request)
             if self.cancelled(key):raise InterruptedError('Cancelled before submission.')
-            app.launch(request,reserved_id=key)
+            if graph_continuation:app.launch(request,reserved_id=key,graph_continuation=graph_continuation)
+            else:app.launch(request,reserved_id=key)
         except Exception as exc:
             with app.lock:
                 item=app.commands[key]
                 # A worker-start failure may already have written its run evidence.
                 item.update(preparing=False,status='CANCELLED' if isinstance(exc,InterruptedError) else 'FAILED',finished=time.time(),message=str(exc))
-                item['elapsed']=item['finished']-item['started']
+                item['elapsed']=item.get('elapsed_base',0)+item['finished']-item['started']
                 for task in item['tasks'].values():
                     if task.get('status') in {'RUNNING','CANCELLING','PENDING'}:task.update(status=item['status'],message=str(exc),elapsed=item['elapsed'],finished=item['finished'])
                 with (app.storage/(key+'.txt')).open('a',encoding='utf-8') as output:output.write('Preparation '+item['status']+': '+str(exc)+'\n')
@@ -109,10 +122,20 @@ class Launches:
             with app.lock:self.pending.pop(key,None)
     def replay(self,data):
         app=self.app;key=data.get('command');path=data.get('path')
+        if data.get('mode')=='graph-continue':
+            import ui_task_graph
+            prior=ui_task_graph.continuation(app,path)
+            return self.start(dict(action='task-graph'),graph_continuation=prior)
         with app.lock:
             item=app.commands.get(key) if key else next((c for c in sorted(app.commands.values(),key=lambda c:c['started'],reverse=True) if app.history_key(c.get('path'))==app.history_key(path) and path),None)
             if item and item.get('status') in {'RUNNING','STOPPING'}:raise ValueError('This run is still active.')
             item=json.loads(json.dumps(item)) if item else None
+        if item and item.get('graph_snapshot_from'):
+            import ui_task_graph
+            if not item.get('path'):
+                return self.replay(dict(path=item['graph_snapshot_from'], mode='graph-continue'))
+            prior=ui_task_graph.continuation(app,item.get('path'),restart=True)
+            return self.start(dict(action='task-graph',display_name=item.get('display_name')),graph_continuation=prior)
         if data.get('mode')=='continue':
             folder=app.run_folder(path or (item or {}).get('path'))
             if not folder or not (folder/'schedule_state.json').is_file():raise ValueError('Choose an interrupted schedule to continue.')

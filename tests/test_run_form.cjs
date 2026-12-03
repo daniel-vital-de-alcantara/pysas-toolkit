@@ -26,7 +26,7 @@ async function harness(t){
   w.fetch=async(url,options={})=>{
     const data=options.body?JSON.parse(options.body):null;calls.push({url,data});
     let result=snapshot,ok=true;
-    if(responses.has(url)){const response=responses.get(url),value=typeof response==='function'?await response(data):response;return {ok:!value.error,json:async()=>value};}
+    if(responses.has(url)){const response=responses.get(url),value=typeof response==='function'?await response(data):response;return {ok:!value.error,json:async()=>value,blob:async()=>new w.Blob([JSON.stringify(value)])};}
     if(url==='/api/run-plan'){
       if(defer){const callback=defer;defer=null;return callback(data);}
       if(failure){result={error:failure};ok=false;}
@@ -166,6 +166,31 @@ test('an older inspector retains replay actions outside the recent command list'
   await w.testRun.showCommand('old');assert.ok($('inspector-execution-controls').querySelector('[data-run-again]'));assert.ok($('inspector-execution-controls').querySelector('[data-continue-schedule]'));
 });
 
+test('Graph Save writes JSON through the file picker and portable Save downloads the returned bytes',async t=>{
+  const {w,calls,setResponse}=await harness(t);
+  const graph={id:'json_file',name:'Monthly / graph'};
+  let picker,blob,closed=false;
+  w.showSaveFilePicker=async options=>{
+    picker=options;
+    return {name:'my-graph.json',createWritable:async()=>({write:async value=>{blob=value;},close:async()=>{closed=true;}})};
+  };
+  const read=value=>new Promise((resolve,reject)=>{
+    const reader=new w.FileReader();reader.onload=()=>resolve(JSON.parse(reader.result));reader.onerror=reject;reader.readAsText(value);
+  });
+  const saved=await w.PySASGraphHost.saveGraphFile(graph);
+  assert.equal(picker.suggestedName,'Monthly _ graph.graph.json');
+  assert.equal(saved.name,'my-graph.json');assert.equal(closed,true);assert.deepEqual(await read(blob),graph);
+  assert.equal(calls.some(c=>c.url.startsWith('/api/task-graph')),false);
+  delete w.showSaveFilePicker;
+  const portable={...graph,assets:{digest:'sample'}};
+  setResponse('/api/task-graph-export',portable);
+  let download;
+  w.URL.createObjectURL=value=>{blob=value;return 'blob:https://localhost/example';};
+  w.HTMLAnchorElement.prototype.click=function(){download=this.download;};
+  await w.PySASGraphHost.saveGraphFile(graph,{portable:true});
+  assert.equal(download,'Monthly _ graph.portable.graph.json');assert.deepEqual(await read(blob),portable);
+});
+
 
 test('the graph shows the submitted branch preparing and permits retry after that branch fails',async t=>{
   const {w,$,calls,snapshot,setResponse}=await harness(t);
@@ -179,14 +204,17 @@ test('the graph shows the submitted branch preparing and permits retry after tha
     return node;
   });
   value.edges=[{from:'Extract',to:'Downstream'}];
-  setResponse('/api/task-graphs',{graphs:[{id:value.id,name:value.name,nodes:3}]});
-  setResponse('/api/task-graphs?id='+value.id,{graph:value,revision:'rev'});
+  w.XMLHttpRequest=class{
+    constructor(){this.upload={};this.status=200;}
+    open(){} setRequestHeader(){}
+    send(){this.responseText=JSON.stringify({graph:value});this.onload();}
+  };
   setResponse('/api/stream-job',{status:'READY',result:{egp:value.egp}});
   for(const filename of ['stream.js','source-cards.js','graph-layout.js','graph.js'])w.eval(fs.readFileSync(path.join(root,'ui',filename),'utf8'));
   w.testRun.navigate('graph');
-  await settle(()=>$('graph-saved').options.length===2);
-  $('graph-saved').value=value.id;
-  $('graph-load').click();
+  const input=$('graph-import');
+  Object.defineProperty(input,'files',{value:[new w.File(['{}'],'parallel.graph.json')]});
+  input.dispatchEvent(new w.Event('change',{bubbles:true}));
   await settle(()=>$('graph-title').textContent===value.name&&!$('graph-run').disabled);
   const card=id=>$('graph-nodes').querySelector(`[data-graph-node="${id}"]`);
   const status=id=>card(id).querySelector('.taskgraph-node-status').textContent;

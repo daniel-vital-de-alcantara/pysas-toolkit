@@ -390,7 +390,7 @@ def stream_history(app):
                     if manifest.stat().st_size>20*1024**2:continue
                     plan=json.loads(manifest.read_text(encoding='utf-8'));candidates=[]
                     for task in plan['tasks']:
-                        if task.get('kind')=='graph':continue
+                        if task.get('kind')=='graph' or 'reused_elapsed' in task:continue
                         candidate=(folder/task['path']).resolve()
                         if candidate.is_relative_to(folder.resolve()):candidates.append(candidate)
                 except (OSError,ValueError,KeyError,TypeError):continue

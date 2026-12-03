@@ -87,7 +87,7 @@ Status: target-environment checks pending. The user authorized publishing testin
 ## Nested graphs (preview.42)
 
 - Add a graph card and open it with its drawer, double-click and keyboard Enter. Build multiple levels and return with Back, Alt+Backspace and breadcrumbs. Check each viewport, links, names and source edits survive save/restore and Undo/Redo across levels. Check narrow windows, scaling and Alt menu placement.
-- Copy the same saved graph into two cards. Edit one and verify the other/saved graph is unaffected. Replace a card from JSON, navigate during that read, and check the response attaches to the correct card. Changes made after a read starts must be retained. Save an inner level to the library and reuse it in another orchestration.
+- Copy the same graph JSON into two cards. Edit one and verify the other card and JSON file are unaffected. Navigate during a replacement read and verify it attaches to the correct card. Edits made after a read starts must be retained. Save an inner level as JSON and reuse it in another orchestration.
 - Test A → inner graph → Z with inner branches, joins and another nested graph. Z waits for every inner task to succeed. Verify parent/child setup order in actual submitted source, with repeated local IDs/names across graphs. Test inherited and explicit connections and WORK choices.
 - Run a graph with outer limit 3 and inner limits 1 and 2; verify the count of actual SAS sessions stays within both limits. Failure blocks inner and outer dependents; independent branches finish. Stop an inner graph while a sibling runs, stop one inner source file, and stop the whole outer run.
 - Inspect a completed inner graph while another outer branch is running. Its consolidated log, child task statuses, elapsed time, outputs, Copy/Download and ZIP must already be usable. Inspect the same folders offline after restart and after a saved-data restore.
@@ -100,3 +100,9 @@ Status: target-environment checks pending. The user authorized publishing testin
 - Check arrow focus, Space selection, Ctrl+arrow card movement, Alt+arrow panning, Escape, Alt+Backspace and the Alt → F File commands.
 - Launch a graph and confirm the canvas stays open. Submitted cards show preparation, then task status and elapsed time. Run selected should label only the selected scope and its containing cards.
 - Run two branches. After one fails and its descendants are blocked, select the failed branch and retry while the other is still running. Check that preparing, queued and running cards retain duplicate protection. Inspect the independent retry and original results.
+
+## Graph files, continuation and card inspection (preview.44)
+
+- Use Alt → F → S to save a graph JSON in a project folder. Use Alt → F → O to reopen it from disk and verify its card history, canvas and dependencies. Open an existing JSON from `settings/graphs`, and check a portable copy opens against its embedded sources on a second installation.
+- Start a graph whose nested branch has a successful task, a failing task and one blocked dependent. Keep an independent outer branch busy. Inspect the failed card, choose Continue graph, and verify that only unfinished tasks in that card are submitted. Check the cumulative duration, consolidated log, Previous attempt link and refreshed linked SAS source.
+- From the canvas inspect a leaf and its containing graph. Copy each `.log` as a file and open each corresponding folder. Check the continued branch has the original successful outputs and current retry artifacts arranged in the same hierarchy.

@@ -28,7 +28,7 @@ test('camera fit, directional navigation and history retain layout and sources',
 
 function harness(t,{automatic=true}={}){
   const dom=new JSDOM(fs.readFileSync(path.join(root,'ui/index.html'),'utf8'),{url:'http://localhost/#graph',runScripts:'outside-only',pretendToBeVisual:true});t.after(()=>dom.window.close());
-  const w=dom.window,$=id=>w.document.getElementById(id),requests=[],uploads=[],sourceInfo=new Map(),snapshot={token:'csrf',windows:false,files:['connection.egp'],commands:[],shared_work:{enabled:false,path:'/server/shared',libref:'VDI'}};
+  const w=dom.window,$=id=>w.document.getElementById(id),requests=[],uploads=[],saves=[],sourceInfo=new Map(),snapshot={token:'csrf',windows:false,files:['connection.egp'],commands:[],shared_work:{enabled:false,path:'/server/shared',libref:'VDI'}};
   let imported=null,jobs=null,xhrHandler=null,failure='',deferred=new Map();
   const ref=name=>({path:'tasks/stream-sources/'+name,name,sha256:'a'.repeat(64),lines:20,has_code:true,sections:['Extract','Summary'],...sourceInfo.get(name)});
   const catalog={programs:[{id:'A',name:'Libraries',flow:'Setup',member:'A/code.sas'},{id:'B',name:'Extract',flow:'Tasks',member:'B/code.sas'},{id:'External',name:'Linked source',flow:'Tasks',member:null}],warnings:[]};
@@ -36,18 +36,19 @@ function harness(t,{automatic=true}={}){
   w.confirm=()=>true;
   w.XMLHttpRequest=class{constructor(){this.upload={};this.status=200;}open(method,url){this.url=url;}setRequestHeader(key,value){assert.equal(key,'X-PySAS-Token');assert.equal(value,'csrf');}send(file){uploads.push({url:this.url,file});setImmediate(()=>{const finish=result=>{this.responseText=JSON.stringify(result);this.onload();};this.upload.onprogress?.({lengthComputable:true,loaded:1,total:1});if(xhrHandler)return xhrHandler(this.url,file,finish);finish(this.url==='/api/task-graph-import'?{graph:clone(imported)}:ref(file.name));});}};
   const host={request:async(url,data)=>{requests.push({url,data:data?clone(data):null});if(deferred.has(url)){const fn=deferred.get(url);deferred.delete(url);return fn(data);}if(failure)throw Error(failure);
-      if(url==='/api/task-graphs')return data?{graph:data.graph,revision:'rev'+requests.length,path:'settings/graphs/'+data.graph.id+'.json'}:{graphs:[]};
-      if(url.startsWith('/api/task-graphs?id='))return {graph:clone(imported),revision:'saved-rev'};
       if(url==='/api/stream-file')return {...ref(data.path.split('/').at(-1)),...(data.name?{name:data.name}:{}),origin_path:data.path};
       if(url==='/api/task-graph-refresh')return {graph:data.graph};
       if(url==='/api/submit')return {id:'graph-run-1'};
       if(url==='/api/stop')return {ok:true};
-      if(url==='/api/task-graph-export')return {path:'tasks/.workbench/artifacts/plan.graph.json'};
+      if(url==='/api/task-graph-export')return {...data.graph,assets:{}};
       if(url==='/api/task-graph-check')return {nodes:data.graph.nodes.length,setup:data.graph.setup.length,edges:data.graph.edges.length};
       if(url==='/api/stream-job'){const custom=jobs?.(data);if(custom)return custom;if(data.kind==='connection')return ready({egp:automatic||data.path?ref(data.path?.split('/').at(-1)||'connection.egp'):null,catalog});if(data.kind==='project')return ready({project:data.project,catalog});return ready({file:ref(data.program_id+'.sas'),program:catalog.programs.find(p=>p.id===data.program_id)});}
       if(url==='/api/stream-analyze')return {lines:data.code.split('\n').length,has_code:!!data.code.trim(),sections:[...data.code.matchAll(/section_start: (.+?);/g)].map(match=>match[1]),section_issues:[]};
       throw Error('Unexpected endpoint: '+url);
-    },startRun:async(data,options)=>{requests.push({url:'/api/submit',data:clone(data),options});if(options.overview!==false)host.navigate('overview');return {id:'graph-run-1'};},inspect:async id=>requests.push({url:'/inspect',id}),fileActions:({path},label)=>`<a download href="/api/download?path=${path}">Download ${label}</a><button data-copy-target='{"path":"${path}"}'>Copy file</button>`,navigate:page=>{w.document.body.classList.toggle('graph-page',page==='graph');$('page-overview').hidden=page!=='overview';$('page-graph').hidden=page!=='graph';},badge:()=>'',timer:()=>'',refresh:async()=>{},expectedText:()=>''};
+    },startRun:async(data,options)=>{requests.push({url:options.endpoint||'/api/submit',data:clone(data),options});if(options.overview!==false)host.navigate('overview');return {id:'graph-run-1'};},
+    inspect:async id=>requests.push({url:'/inspect',id}),inspectPath:path=>requests.push({url:'/inspect-path',path}),
+    saveGraphFile:async(graph,{portable,current})=>{if(failure)throw Error(failure);const value=portable?await host.request('/api/task-graph-export',{graph}):graph;if(!current())return null;saves.push(clone(value));return {name:graph.name+'.graph.json',download:false};},
+    navigate:page=>{w.document.body.classList.toggle('graph-page',page==='graph');$('page-overview').hidden=page!=='overview';$('page-graph').hidden=page!=='graph';},badge:()=>'',timer:()=>'',refresh:async()=>{},expectedText:()=>''};
   w.PySASGraphHost=host;
   for(const filename of ['stream.js','source-cards.js','graph-layout.js','graph.js'])w.eval(fs.readFileSync(path.join(root,'ui',filename),'utf8'));
   $('page-overview').hidden=true;$('page-graph').hidden=false;w.document.body.classList.add('graph-page');w.PySASGraph.update(snapshot,'graph');
@@ -59,10 +60,10 @@ function harness(t,{automatic=true}={}){
   const start=()=>settle(()=>requests.some(r=>r.url==='/api/stream-job')&&$('graph-connection-summary').textContent!=='Reading project…');
   const add=name=>{$('graph-add-task').click();if(name)input('graph-task-name',name);return nodes().at(-1).dataset.graphNode;};
   const inline=async(code='%let ids=12;')=>{change(rows()[0].querySelector('[data-source-field="source_kind"]'),'inline');input(rows()[0].querySelector('textarea'),code);await settle(()=>!$('graph-save').disabled);};
-  const save=async()=>{const prior=requests.filter(r=>r.url==='/api/task-graphs'&&r.data).length;$('graph-save').click();await settle(()=>requests.filter(r=>r.url==='/api/task-graphs'&&r.data).length>prior&&!$('graph-save').disabled);return requests.findLast(r=>r.url==='/api/task-graphs'&&r.data).data.graph;};
+  const save=async()=>{const prior=saves.length;$('graph-save').click();await settle(()=>saves.length>prior&&!$('graph-save').disabled);return saves.at(-1);};
   const key=(element,key,extras={})=>element.dispatchEvent(new w.KeyboardEvent('keydown',{bubbles:true,cancelable:true,key,...extras}));
   const pointer=(type,target,x,y,extras={})=>{const event=new w.Event(type,{bubbles:true,cancelable:true});Object.defineProperties(event,Object.fromEntries(Object.entries({pointerId:1,button:0,clientX:x,clientY:y,...extras}).map(([name,value])=>[name,{value}])));target.dispatchEvent(event);};
-  return {w,$,snapshot,ref,catalog,ready,requests,uploads,start,add,inline,save,rows,nodes,input,change,upload,key,pointer,sourceInfo,setImported:value=>imported=value,setJobs:value=>jobs=value,setXHR:value=>xhrHandler=value,setFailure:value=>failure=value,setDefer:(url,fn)=>deferred.set(url,fn)};
+  return {w,$,snapshot,ref,catalog,ready,requests,uploads,saves,start,add,inline,save,rows,nodes,input,change,upload,key,pointer,sourceInfo,setImported:value=>imported=value,setJobs:value=>jobs=value,setXHR:value=>xhrHandler=value,setFailure:value=>failure=value,setDefer:(url,fn)=>deferred.set(url,fn)};
 }
 
 test('canvas preserves editing on non-Windows and never starts a run automatically',async t=>{
@@ -100,7 +101,7 @@ test('background extraction survives selecting another task and cannot resurrect
   nodes()[0].querySelector('[data-edit-task]').click();rows()[0].querySelector('[data-source-action="program-remove"]').click();box=rows()[0].querySelector('[data-egp-program="A"]');box.checked=true;box.dispatchEvent(new w.Event('change',{bubbles:true}));await pause(10);$('graph-remove-node').click();finish();await pause(20);assert.equal((await save()).nodes.length,1);
 });
 test('portable import restores viewport, source choices, setup and links; export offers file Copy',async t=>{
-  const {$,start,upload,setImported,ref,save,requests}=harness(t);await start();const g=graph([node('A',-80,95),node('B',400,130)],[{from:'A',to:'B'}],[node('Setup')]);g.viewport={x:-120,y:210,zoom:.75};g.egp=ref('connection.egp');g.nodes[0].rows[0].file=ref('source.sas');g.nodes[0].rows[0].mode='lines';g.nodes[0].rows[0].row_end=7;g.nodes[1].export_tables=true;setImported(g);await upload($('graph-import'),'graph.json');await settle(()=>$('graph-nodes').children.length===2);const saved=await save();assert.deepEqual(saved.viewport,g.viewport);assert.deepEqual(saved.edges,g.edges);assert.equal(saved.nodes[0].rows[0].row_end,7);assert.equal(saved.nodes[1].export_tables,true);$('graph-export').click();await settle(()=>$('graph-saved-actions').querySelector('[data-copy-target]'));assert.equal(requests.filter(r=>r.url==='/api/task-graph-export').length,1);
+  const {$,start,upload,setImported,ref,save,saves,requests}=harness(t);await start();const g=graph([node('A',-80,95),node('B',400,130)],[{from:'A',to:'B'}],[node('Setup')]);g.viewport={x:-120,y:210,zoom:.75};g.egp=ref('connection.egp');g.nodes[0].rows[0].file=ref('source.sas');g.nodes[0].rows[0].mode='lines';g.nodes[0].rows[0].row_end=7;g.nodes[1].export_tables=true;setImported(g);await upload($('graph-import'),'graph.json');await settle(()=>$('graph-nodes').children.length===2);const saved=await save();assert.deepEqual(saved.viewport,g.viewport);assert.deepEqual(saved.edges,g.edges);assert.equal(saved.nodes[0].rows[0].row_end,7);assert.equal(saved.nodes[1].export_tables,true);$('graph-export').click();await settle(()=>saves.at(-1)?.assets);assert.equal(requests.filter(r=>r.url==='/api/task-graph-export').length,1);assert.equal(requests.some(r=>r.url.startsWith('/api/task-graphs')),false);
 });
 test('panning and zooming preserve the world point and are remembered in JSON',async t=>{
   const {w,$,start,add,save,pointer}=harness(t);await start();add();$('graph-close-drawer').click();const initial=(await save()).viewport;pointer('pointerdown',$('graph-canvas'),500,350);pointer('pointermove',$('graph-canvas'),540,390);pointer('pointerup',$('graph-canvas'),540,390);$('graph-canvas').dispatchEvent(new w.MouseEvent('click',{bubbles:true}));let current=await save();assert.equal(current.viewport.x,initial.x+40);assert.equal(current.viewport.y,initial.y+40);const before=current.viewport;const wheel=new w.WheelEvent('wheel',{bubbles:true,cancelable:true,ctrlKey:true,deltaY:-50,clientX:400,clientY:300});$('graph-canvas').dispatchEvent(wheel);current=await save();assert.ok(current.viewport.zoom>before.zoom);assert.ok(Math.abs((400-before.x)/before.zoom-(400-current.viewport.x)/current.viewport.zoom)<.0001);
@@ -118,9 +119,9 @@ test('pending restore protects edits made during upload and source errors stay l
   const {$,start,add,input,upload,setXHR,save,setFailure}=harness(t);await start();add('Current');let finish;setXHR((url,file,done)=>{finish=()=>done({graph:graph([node('Imported')])});});await upload($('graph-import'),'graph.json');input('graph-task-name','Latest name');finish();await settle(()=>$('graph-use-import').hidden===false);assert.equal((await save()).nodes[0].name,'Latest name');$('graph-use-import').click();assert.equal((await save()).nodes[0].name,'Imported');setFailure('Cannot save this folder');$('graph-save').click();await settle(()=>$('graph-file-status').textContent.includes('Cannot save'));assert.equal($('error').textContent,'');
 });
 test('late portable export cannot attach an old plan to a new graph',async t=>{
-  const {$,start,add,setDefer}=harness(t);await start();add('Old task');let finish;
+  const {$,start,add,setDefer,saves}=harness(t);await start();add('Old task');let finish;
   setDefer('/api/task-graph-export',()=>new Promise(resolve=>{finish=()=>resolve({path:'old-plan.graph.json'});}));$('graph-export').click();await settle(()=>finish);
-  $('graph-new').click();await settle(()=>$('graph-save').disabled===false);assert.equal($('graph-nodes').children.length,0);finish();await pause(20);assert.equal($('graph-saved-actions').textContent,'');assert.equal($('graph-file-status').textContent.includes('Portable JSON ready'),false);
+  $('graph-new').click();await settle(()=>$('graph-save').disabled===false);assert.equal($('graph-nodes').children.length,0);finish();await pause(20);assert.equal(saves.length,0);assert.equal($('graph-file-status').textContent,'');
 });
 test('untrusted names are escaped and polling never takes the inline editor focus',async t=>{
   const {w,$,start,add,inline,nodes,rows,input,snapshot}=harness(t);await start();add('<img src=x onerror=alert(1)>');await inline();assert.equal(nodes()[0].querySelector('img'),null);assert.match(nodes()[0].textContent,/<img/);const editor=rows()[0].querySelector('textarea');editor.focus();editor.setSelectionRange(3,5);w.PySASGraph.update(snapshot,'graph');assert.equal(w.document.activeElement,editor);assert.equal(editor.selectionStart,3);input(editor,'%let ids=13;');await settle(()=>!$('graph-save').disabled);assert.equal(w.document.activeElement.tagName,'TEXTAREA');assert.equal(w.document.activeElement.value,'%let ids=13;');
@@ -329,24 +330,24 @@ test('running an inner graph sends its root document and graph path; ancestor sc
   snapshot.commands=[];w.PySASGraph.update(snapshot,'graph');$('graph-run').click();await settle(()=>requests.some(r=>r.url==='/api/submit'));const sent=requests.find(r=>r.url==='/api/submit').data;assert.deepEqual(sent.graph_path,['Left']);assert.equal(sent.graph.nodes.length,2);assert.equal(sent.graph.id,'example');assert.equal(sent.task_ids,undefined);
 });
 
-test('graph card reuse loads an independent saved copy, and nested runs show their qualified state',async t=>{
-  const {w,$,nodes,requests,setImported,save,snapshot}=await nestedFixture(t);nodes()[0].querySelector('[data-edit-task]').click();
-  const replacement=graph([node('Replacement')]);replacement.nodes[0].rows=[];setImported(replacement);$('graph-child-saved').innerHTML='<option value="library">Library workflow</option>';$('graph-child-saved').value='library';$('graph-child-load').click();await settle(()=>requests.some(r=>r.url==='/api/task-graphs?id=library')&&!$('graph-save').disabled);
+test('graph card reuse loads an independent JSON copy, and nested runs show their qualified state',async t=>{
+  const {w,$,nodes,upload,setImported,save,snapshot}=await nestedFixture(t);nodes()[0].querySelector('[data-edit-task]').click();
+  const replacement=graph([node('Replacement')]);replacement.nodes[0].rows=[];setImported(replacement);await upload($('graph-child-import'),'workflow.graph.json');await settle(()=>$('graph-child-status').textContent.includes('graph copy ready'));
   let saved=await save();assert.equal(saved.nodes[0].name,'Left');assert.equal(saved.nodes[0].graph.nodes[0].id,'Replacement');assert.equal(saved.nodes[1].graph.nodes[0].id,'A');assert.notEqual(saved.nodes[0].graph.id,replacement.id);
   $('graph-undo').click();saved=await save();assert.equal(saved.nodes[0].graph.nodes[0].id,'A');
   nodes()[0].querySelector('[data-open-graph]').click();await settle(()=>$('graph-loading').hidden);snapshot.commands=[{id:'root-run',action:'task-graph',graph_id:'example',status:'RUNNING',started:1,tasks:{hashed:{key:'hashed',node_path:['Left','A'],kind:'task',status:'RUNNING',started:1}}}];w.PySASGraph.update(snapshot,'graph');assert.ok(nodes()[0].classList.contains('task-running'));
   $('graph-parent').click();snapshot.commands[0].tasks.Left={key:'Left',node_path:['Left'],kind:'graph',status:'RUNNING',started:1};w.PySASGraph.update(snapshot,'graph');assert.ok(nodes()[0].classList.contains('task-running'));assert.equal(nodes()[1].classList.contains('task-running'),false);
 });
 
-test('saving an inner level as a library graph keeps the parent identity and inherited connection',async t=>{
-  const {$,nodes,requests,save}=await nestedFixture(t);nodes()[0].querySelector('[data-open-graph]').click();await settle(()=>$('graph-loading').hidden);$('graph-save-level').click();await settle(()=>requests.some(r=>r.url==='/api/task-graphs'&&r.data)&&!$('graph-save-level').disabled);
-  const copy=requests.find(r=>r.url==='/api/task-graphs'&&r.data).data.graph;assert.equal(copy.name,'Left');assert.equal(copy.egp.name,'connection.egp');assert.notEqual(copy.id,'example');assert.equal(copy.inherit_connection,undefined);
-  assert.equal((await save()).id,'example');assert.equal($('graph-title').textContent,'Left');assert.equal($('graph-save').textContent,'Save full graph');
+test('saving an inner level to JSON keeps the parent identity and inherited connection',async t=>{
+  const {$,nodes,saves,save}=await nestedFixture(t);nodes()[0].querySelector('[data-open-graph]').click();await settle(()=>$('graph-loading').hidden);$('graph-save-level').click();await settle(()=>saves.length&&!$('graph-save-level').disabled);
+  const copy=saves[0];assert.equal(copy.name,'Left');assert.equal(copy.egp.name,'connection.egp');assert.notEqual(copy.id,'example');assert.equal(copy.inherit_connection,undefined);
+  assert.equal((await save()).id,'example');assert.equal($('graph-title').textContent,'Left');assert.equal($('graph-save').textContent,'Save full graph JSON…');
 });
 
 test('a graph copy completing after entering its canvas rebinds editing to the copied graph',async t=>{
-  const {$,nodes,add,inline,setDefer,save}=await nestedFixture(t);nodes()[0].querySelector('[data-edit-task]').click();$('graph-child-saved').innerHTML='<option value="library">Library</option>';$('graph-child-saved').value='library';
-  let finish,entered=false;setDefer('/api/task-graphs?id=library',()=>{entered=true;return new Promise(resolve=>finish=resolve);});$('graph-child-load').click();await settle(()=>entered);$('graph-enter-group').click();assert.equal(nodes()[0].dataset.graphNode,'A');
+  const {$,nodes,add,inline,setXHR,upload,save}=await nestedFixture(t);nodes()[0].querySelector('[data-edit-task]').click();
+  let finish;setXHR((url,file,done)=>{finish=done;});await upload($('graph-child-import'),'library.graph.json');await settle(()=>finish);$('graph-enter-group').click();assert.equal(nodes()[0].dataset.graphNode,'A');
   const replacement=graph([node('Replacement')]);finish({graph:replacement});await settle(()=>!$('graph-save').disabled&&nodes()[0]?.dataset.graphNode==='Replacement');assert.equal($('graph-title').textContent,'Left');
   add('After copy');await inline('%put attached_to_copy;');const saved=await save();assert.equal(saved.nodes[0].graph.nodes.length,2);assert.equal(saved.nodes[0].graph.nodes[1].rows[0].code,'%put attached_to_copy;');assert.equal(saved.nodes[1].graph.nodes[0].id,'A');
 });
@@ -398,21 +399,54 @@ test('keyboard focus, multi-selection, moving cards and panning are independent'
   assert.equal(w.document.activeElement,$('graph-canvas'));
 });
 
-test('opening a saved graph shows feedback above the canvas after the File menu closes',async t=>{
-  const {$,start,setDefer}=harness(t);await start();
+test('opening a graph JSON shows feedback above the canvas after the File menu closes',async t=>{
+  const {$,start,setXHR,upload}=harness(t);await start();
   const target=graph([node('A')]);target.name='Saved workflow';
-  $('graph-saved').innerHTML='<option value="saved">Saved workflow</option>';
   $('graph-file-menu').open=true;
   let finish;
-  setDefer('/api/task-graphs?id=saved',()=>new Promise(resolve=>{finish=resolve;}));
-  $('graph-load').click();
+  setXHR((url,file,done)=>{finish=done;});
+  await upload($('graph-import'),'saved.graph.json');
   await settle(()=>finish);
   $('graph-canvas').click();
   assert.equal($('graph-file-menu').open,false);
   assert.equal($('graph-loading').hidden,false);
   assert.equal($('graph-nodes').getAttribute('aria-busy'),'true');
-  finish({graph:target,revision:'saved'});
+  finish({graph:target});
   await settle(()=>$('graph-loading').hidden);
   assert.equal($('graph-title').textContent,'Saved workflow');
   assert.equal($('graph-nodes').getAttribute('aria-busy'),'false');
+});
+
+test('Inspect opens the exact card folder and Continue targets a failed graph while its sibling runs',async t=>{
+  const {w,$,nodes,snapshot,requests,key}=await nestedFixture(t);
+  const left='tasks/schedules/run/tasks/task_Left',right='tasks/schedules/run/tasks/task_Right';
+  snapshot.commands=[{id:'parent',action:'task-graph',graph_id:'example',status:'RUNNING',started:1,tasks:{
+    Left:{node_path:['Left'],kind:'graph',status:'FAILED',path:left,elapsed:24},
+    Right:{node_path:['Right'],kind:'graph',status:'RUNNING',path:right},
+    A:{node_path:['Left','A'],kind:'task',status:'FAILED',path:left+'/node_001'},
+    RightA:{node_path:['Right','A'],kind:'task',status:'RUNNING',path:right+'/node_001'},
+  }}];
+  w.PySASGraph.update(snapshot,'graph');
+  nodes()[0].querySelector('[data-inspect-card]').click();
+  assert.equal(requests.at(-1).path,left);
+  nodes()[0].querySelector('[data-open-graph]').click();
+  await settle(()=>$('graph-loading').hidden);
+  nodes()[0].querySelector('[data-inspect-card]').click();
+  assert.equal(requests.at(-1).path,left+'/node_001');
+  $('graph-parent').click();
+  key(nodes()[0].querySelector('[data-graph-focus]'),'F10',{shiftKey:true});
+  const button=$('graph-context-menu').querySelector('[data-graph-context="continue"]');
+  assert.equal(button.hidden,false);
+  button.click();
+  const request=requests.at(-1);
+  assert.deepEqual(request.data,{path:left,mode:'graph-continue'});
+  assert.equal(request.options.overview,false);
+  assert.equal(request.options.graphRun.elapsed_base,24);
+  const continued='tasks/schedules/continued';
+  snapshot.commands.unshift({id:'resumed',action:'task-graph',graph_id:'example',graph_card_scope:true,graph_run_path:['Left'],
+    status:'SUCCESS',started:2,path:continued,tasks:{A:{node_path:['Left','A'],kind:'task',status:'SUCCESS',path:continued+'/node_001'}}});
+  w.PySASGraph.update(snapshot,'graph');
+  nodes()[0].querySelector('[data-inspect-card]').click();
+  assert.equal(requests.at(-1).path,continued);
+  assert.equal($('page-graph').hidden,false);
 });

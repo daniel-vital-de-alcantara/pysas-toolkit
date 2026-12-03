@@ -20,6 +20,7 @@ import graph_worker
 import pysas_ui as ui
 import ui_stream
 import ui_task_graph as graph
+from test_task_graph import seed_legacy_saved_graph
 
 
 def task(key):
@@ -192,7 +193,7 @@ class TaskGraphExecutionTests(unittest.TestCase):
                 detail=self.app.command_details(item['id']);self.assertEqual(detail['status'],'SUCCESS');self.assertEqual(len(detail['tasks']),len(keys));self.assertTrue(any(f['name']=='run.log' for f in detail['files']))
 
     def test_full_backup_remaps_colliding_graph_identity_inside_saved_replay_choices(self):
-        graph.save(self.app,{'graph':self.value});key='saved';spec=self.app.storage/'artifacts'/key/'launch/request.json';spec.parent.mkdir(parents=True);ui.atomic_json(spec,dict(action='task-graph',graph=self.value,task_ids=['A','C']))
+        seed_legacy_saved_graph(self.app,self.value);key='saved';spec=self.app.storage/'artifacts'/key/'launch/request.json';spec.parent.mkdir(parents=True);ui.atomic_json(spec,dict(action='task-graph',graph=self.value,task_ids=['A','C']))
         self.app.commands[key]=dict(id=key,action='task-graph',graph_id='execution',status='SUCCESS',started=1,name='Daily',args=[],tasks={},launch_request=self.app.relative(spec));self.app.save(self.app.commands[key])
         archive,_=self.app.backup()
         with archive:raw=archive.read()

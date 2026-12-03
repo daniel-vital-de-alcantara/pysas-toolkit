@@ -19,7 +19,9 @@ def execute(folder, runner=run_sas, event_sink=None):
     event_sink=event_sink or stream_worker.emit;folder=Path(folder).resolve()
     plan=json.loads((folder/'task-graph-plan.json').read_text(encoding='utf-8'))
     definitions=[dict(t,parent_id=None if t.get('parent_id')==plan.get('root_parent') else t.get('parent_id')) for t in plan['tasks']]
-    tasks={t['task_id']:dict(t,status='PENDING',elapsed=0,message='',started=None) for t in definitions}
+    tasks={t['task_id']:dict(t,status='SUCCESS' if 'reused_elapsed' in t else 'PENDING',elapsed=t.get('reused_elapsed',0),
+                            message='Completed in an earlier part; original output retained.' if 'reused_elapsed' in t else '',started=None)
+           for t in definitions}
     started=plan.get('started') or time.time();control=os.environ.get('PYSAS_UI_CONTROL_FILE');stopped=False
     groups={key:t for key,t in tasks.items() if t.get('kind')=='graph'}
     children={key:[t for t in tasks.values() if t.get('parent_id')==key] for key in [None,*groups]}
@@ -34,7 +36,7 @@ def execute(folder, runner=run_sas, event_sink=None):
     ancestry={key:ancestors(t) for key,t in tasks.items()}
     def stopping():return bool(control and Path(control).is_file())
     def finish(task,status,message):
-        task.update(status=status,message=message,elapsed=time.time()-task['started'] if task.get('started') else 0)
+        task.update(status=status,message=message,elapsed=task.get('elapsed_base',0)+(time.time()-task['started'] if task.get('started') else 0))
         if task['task_id'] in groups:
             for child in children[task['task_id']]:
                 if child['status']=='PENDING':finish(child,'CANCELLED' if status=='CANCELLED' else 'BLOCKED_DEPENDENCY',message)
@@ -62,6 +64,9 @@ def execute(folder, runner=run_sas, event_sink=None):
             writer.writerows(dict(t,path=(folder/t['path']).relative_to(base).as_posix()) for t in records)
         with (base/'run.log').open('w',encoding='utf-8') as output:
             output.write(f'PySAS graph: {name}\nStatus: {status}\nElapsed: {elapsed:.1f}s\n')
+            if plan.get('continued_from'):
+                output.write(f'Continuation, part {plan["parts"]}. Successful tasks were retained from earlier parts.\n')
+                if root:output.write(f'Previous attempt: {plan["continued_from"]}\nEarlier elapsed: {plan["elapsed_base"]:.1f}s\n')
             output.write('Each source task is one engine.py submission. Shared setup is prepended from outer to inner graphs.\nFailed prerequisites block descendants; independent branches can finish.\n')
             if root:
                 if plan['mode']=='task':output.write('Manual task run: prerequisite execution outside this card was intentionally omitted.\n')
@@ -72,12 +77,17 @@ def execute(folder, runner=run_sas, event_sink=None):
                     for edge in plan['external_prerequisites']:output.write('  '+edge['from']+' -> '+edge['to']+'\n')
             for task in records:
                 output.write('\n\n=== '+task['task_id']+' · '+task['program']+' · '+task['status']+' ===\n')
+                if 'reused_elapsed' in task:output.write('Completed in an earlier part; original output retained.\n')
+                if task.get('refreshed_sources'):output.write('Refreshed linked SAS sources: '+', '.join(task['refreshed_sources'])+'\n')
                 log=folder/task['path']/'run.log'
                 if log.is_file():
                     with log.open(encoding='utf-8') as source:shutil.copyfileobj(source,output,length=1024*1024)
                 else:output.write(task['message'])
         (base/'status.txt').write_text(f'source={name}\nstatus={status}\nstarted={datetime.fromtimestamp(start,timezone.utc).isoformat()}\nelapsed_seconds={elapsed}\n',encoding='utf-8')
-        (base/'graph-result.json').write_text(json.dumps(dict(status=status,elapsed=elapsed,tasks=records),ensure_ascii=False,indent=2),encoding='utf-8')
+        result=base/'graph-result.json';temporary=result.with_suffix('.tmp')
+        temporary.write_text(json.dumps(dict(status=status,elapsed=elapsed,parts=plan.get('parts',1),
+                                            tasks=list(tasks.values()) if root else records),ensure_ascii=False,indent=2),encoding='utf-8')
+        temporary.replace(result)
     event_sink('plan',tasks=definitions)
     with ThreadPoolExecutor(max_workers=plan['workers'],thread_name_prefix='graph-task') as pool:
         running={}
@@ -131,13 +141,11 @@ def execute(folder, runner=run_sas, event_sink=None):
                 for task in tasks.values():
                     if task['status']=='PENDING':finish(task,'BLOCKED_DEPENDENCY','No runnable prerequisite chain remains.')
                 if not any(t['status']=='PENDING' for t in tasks.values()) and not groups:break
-    elapsed=time.time()-started
+    elapsed=plan.get('elapsed_base',0)+time.time()-started
     status='CANCELLED' if stopped else 'SUCCESS' if all(t['status']=='SUCCESS' for t in tasks.values()) else 'FAILED'
     for key,group in reversed(list(groups.items())):
         if not (folder/group['path']/'graph-result.json').is_file():artifacts(folder/group['path'],children[key],group['program'],group['status'],group['elapsed'],group.get('started') or started)
     artifacts(folder,children[None],plan['name'],status,elapsed,started,root=True)
-    # The root result also retains descendants for history and diagnostic tooling.
-    (folder/'graph-result.json').write_text(json.dumps(dict(status=status,elapsed=elapsed,tasks=list(tasks.values())),ensure_ascii=False,indent=2),encoding='utf-8')
     event_sink('summary',path=str(folder),tasks=[dict(t,task_dir=str(folder/t['path'])) for t in tasks.values()])
     event_sink('graph-result',path=str(folder),status=status,elapsed=elapsed,message='Graph stopped.' if stopped else 'All tasks finished.' if status=='SUCCESS' else 'Some tasks failed or were blocked. Inspect the task logs.')
     return 0 if status=='SUCCESS' else 130 if status=='CANCELLED' else 1

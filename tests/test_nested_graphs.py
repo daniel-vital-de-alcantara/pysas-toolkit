@@ -95,7 +95,7 @@ class NestedGraphTests(unittest.TestCase):
     def test_portable_nested_sources_round_trip_and_validate_every_level(self):
         source=self.root/'nested.sas';source.write_text('%put nested_file;',encoding='utf-8');value=copy.deepcopy(self.value)
         group=self.group('G');group['graph']['nodes'][0]['rows']=[dict(id='file',file=ui_stream.describe(self.app,source))];value['nodes']=[group];value['edges']=[]
-        exported=graph.export(self.app,value);raw=self.app.resolve(exported['path']).read_bytes();source.unlink();restored=graph.import_document(self.app,raw)
+        raw=graph.export(self.app,value);source.unlink();restored=graph.import_document(self.app,raw)
         self.assertEqual(restored['nodes'][0]['kind'],'graph');ref=restored['nodes'][0]['graph']['nodes'][0]['rows'][0]['file'];self.assertNotIn('origin_path',ref)
         self.assertEqual(ui_stream.read_asset(self.app,ref,'.sas'),b'%put nested_file;');self.assertEqual(self.run_graph(graph.prepare(self.app,restored)[0],lambda p,s,d,**o:self.output(d))[0],0)
         invalid=copy.deepcopy(value);invalid['nodes'][0]['graph']['edges']=[{'from':'A','to':'B'},{'from':'B','to':'A'}]
@@ -164,6 +164,77 @@ class NestedGraphTests(unittest.TestCase):
             return self.output(destination)
         self.assertEqual(self.run_graph(folder,runner)[0],0)
 
+    def test_continue_failed_card_retains_successes_and_inspects_nested_artifacts(self):
+        import os
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import graph_worker
+        import pysas_ui as ui
+        import ui_storage
+
+        linked=self.root/'retry.sas';linked.write_text('%put broken;',encoding='utf-8')
+        retry=fixtures.task('Retry');retry['rows']=[dict(id='linked',file=ui_stream.describe(self.app,linked))]
+        saved=self.group('Saved',nodes=[fixtures.task('Seed')])
+        value=copy.deepcopy(self.value)
+        value['nodes']=[self.group('G',[saved,retry,fixtures.task('After')],edges=[{'from':'Saved','to':'Retry'},{'from':'Retry','to':'After'}]),fixtures.task('Sibling')]
+        value['edges']=[]
+        folder,_,_=graph.prepare(self.app,value)
+        def initial(_,source,destination,**options):
+            if '%put broken;' in source.read_text(encoding='utf-8'):return self.output(destination,'SAS_ERROR','ERROR: old failure')
+            result=self.output(destination);result.log+='NOTE: saved SAS output\n';return result
+        self.assertEqual(self.run_graph(folder,initial)[0],1)
+        group=folder/'tasks/task_G';relative=self.app.relative(group)
+        self.assertEqual(self.app.details(relative)['graph_continue'],relative)
+        original=self.result(folder);old_elapsed=self.result(group)['elapsed']
+        # The nested branch can be terminal while its original sibling still runs.
+        (folder/'graph-result.json').unlink()
+        original_tasks={t['task_id']:dict(t,path=self.app.relative(folder/t['path'])) for t in original['tasks']}
+        original_tasks['Sibling']['status']='RUNNING'
+        self.app.commands['first']=dict(id='first',action='task-graph',graph_id=value['id'],name=value['name'],
+            path=self.app.relative(folder),status='RUNNING',started=1,tasks=original_tasks)
+        self.assertEqual(self.app.details(relative)['graph_continue'],relative)
+        linked.write_text('%put fixed;',encoding='utf-8');calls=[]
+        source_copies=[]
+        def runner(_,source,destination,**options):
+            code=source.read_text(encoding='utf-8');calls.append(code)
+            result=self.output(destination);result.log+='NOTE: continued SAS output\n';return result
+        class Process:
+            stdin=None
+            def poll(self):return 0
+            def wait(self):return 0
+        def popen(command,**options):
+            source_copies.append(Path(command[3]))
+            with patch.dict(os.environ,options['env']),patch('sys.stdout',new=io.StringIO()):
+                self.assertEqual(graph_worker.execute(Path(command[3]),runner),0)
+            return Process()
+        platform=SimpleNamespace(name='nt',environ=os.environ,path=os.path)
+        with patch('ui_launch.os',platform),patch('pysas_ui.os',platform),patch.object(ui.subprocess,'CREATE_NEW_PROCESS_GROUP',512,create=True),patch.object(ui.subprocess,'CREATE_NO_WINDOW',134217728,create=True),patch('pysas_ui.subprocess.Popen',side_effect=popen):
+            result=self.app.launches.replay(dict(path=relative,mode='graph-continue'))
+            self.assertTrue(result['command']['graph_card_scope'])
+            self.assertEqual(result['command']['graph_preparing_paths'],[['G','Retry'],['G','After']])
+            self.assertEqual(result['command']['elapsed_base'],old_elapsed)
+            self.assertIn(folder,ui_storage.protected_runs(self.app))
+            deadline=time.monotonic()+8
+            while (self.app.launches.working() or self.app.processes) and time.monotonic()<deadline:time.sleep(.01)
+            done=self.app.commands[result['id']]
+            self.assertEqual(done['status'],'SUCCESS',done['message']);self.assertEqual(done['parts'],2)
+            self.assertGreaterEqual(done['elapsed'],old_elapsed)
+        self.assertEqual(len(calls),2)
+        self.assertIn('%put fixed;',calls[0]);self.assertIn('%put task_After;',calls[1])
+        continued=source_copies[0];result=self.result(continued)
+        self.assertEqual(result['status'],'SUCCESS');self.assertEqual(result['parts'],2)
+        self.assertEqual((continued/'task-graph.json').read_bytes(),(folder/'task-graph.json').read_bytes())
+        log=(continued/'run.log').read_text(encoding='utf-8')
+        for marker in ('Continuation, part 2','saved SAS output','continued SAS output','Refreshed linked SAS sources: retry.sas'):
+            self.assertIn(marker,log)
+        self.assertNotIn('ERROR: old failure',log)
+        self.assertIn('ERROR: old failure',(group/'run.log').read_text(encoding='utf-8'))
+        detail=self.app.details(self.app.relative(continued));self.assertFalse(detail['graph_continue'])
+        saved_detail=self.app.details(next(t['path'] for t in detail['tasks'] if t['name']=='Saved'))
+        leaf=self.app.details(saved_detail['tasks'][0]['path'])
+        self.assertEqual(leaf['status'],'SUCCESS');self.assertEqual(leaf['export_scope'],'task')
+        self.assertTrue(any(f['is_log'] for f in leaf['files']))
+
     def test_previous_flat_formats_upgrade_and_nested_authoring_binds_all_levels(self):
         old=copy.deepcopy(self.value);old['format']='pysas-task-graph-1';self.assertEqual(graph.validate_saved(old)['format'],graph.FORMAT)
         old_authoring=dict(format='pysas-task-graph-authoring-1',name='Old authored',egp=str(self.project),setup=[],nodes=[fixtures.task('A')],edges=[])
@@ -173,7 +244,7 @@ class NestedGraphTests(unittest.TestCase):
 
     def test_backup_preserves_nested_definitions_paths_and_replay_scope(self):
         import pysas_ui as ui
-        value=copy.deepcopy(self.value);value['nodes']=[self.group('G')];value['edges']=[];graph.save(self.app,dict(graph=value))
+        value=copy.deepcopy(self.value);value['nodes']=[self.group('G')];value['edges']=[];fixtures.seed_legacy_saved_graph(self.app,value)
         folder,_,_=graph.prepare(self.app,value);self.run_graph(folder,lambda p,s,d,**o:self.output(d));key='nested_saved'
         spec=self.app.storage/'artifacts'/key/'launch/request.json';spec.parent.mkdir(parents=True);ui.atomic_json(spec,dict(action='task-graph',graph=value,graph_path=['G'],task_ids=['A']))
         item=dict(id=key,action='task-graph',graph_id=value['id'],graph_run_path=['G'],graph_task_ids=['A'],status='SUCCESS',started=1,name='Nested saved',args=[],tasks={},path=self.app.relative(folder),launch_request=self.app.relative(spec));self.app.commands[key]=item;self.app.save(item)

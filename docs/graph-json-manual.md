@@ -3,7 +3,7 @@
 Download this file in Graph → File → JSON guide for AI, or Settings → Defaults.
 Give it to an AI together with the program paths, desired order, dependencies
 and shared initialization code. Ask for a `.json` file using the authoring format
-below. In PySAS, choose Graph → File → Restore JSON, then review and save the plan.
+below. In PySAS, choose **Graph → File → Open JSON…**, then review and save the plan.
 
 ## A complete example to copy
 
@@ -190,7 +190,7 @@ Connection/source EGP references have the same shape. EGP rows contain `project`
 and ordered `programs` with `program_id`, `id`, `name`, `flow`, `file` and scope.
 Do not invent hashes: preserve app-exported references or use the authoring format.
 
-Export JSON embeds original source/EGP bytes under `assets`, keyed by SHA-256 with
+**Save portable copy…** embeds SAS and EGP bytes under `assets`, keyed by SHA-256 with
 base64 values, for restoration on another installation. Keep that exported JSON
 unchanged when only analyzing its contents. To edit structure, retain the original
 IDs/references/assets, or generate an authoring plan with accessible local paths.

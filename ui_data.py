@@ -533,7 +533,7 @@ def remaining_work(commands, queued, samples, now):
     for command in commands:
         if command.get('status') not in {'RUNNING', 'STOPPING'}: continue
         if command.get('action') not in {'run', 'watch', 'schedule', 'continue', 'server-refresh', 'stream','task-graph'}: continue
-        if any(t.get('kind')=='graph' for t in command.get('tasks',{}).values()):
+        if command.get('action')=='task-graph' and not command.get('preparing'):
             forecasts.append(remaining_graph(command,now));continue
         args = command.get('args', [])
         workers = int(args[args.index('--workers')+1]) if '--workers' in args else command.get('workers',1)
