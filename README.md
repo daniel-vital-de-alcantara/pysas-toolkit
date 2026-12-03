@@ -39,7 +39,7 @@ is required. Inaccessible members remain listed with unknown metadata; readable 
 with warnings and incomplete storage totals. Saved snapshots remain available offline and travel with saved-data
 backups; missing metadata is shown as unknown.
 
-The released command-line toolkit is version 0.3.18. The current UI preview is 0.4.0-preview.44.
+The released command-line toolkit is version 0.3.18. The current UI preview is 0.4.0-preview.45.
 
 Preview.44 saves graph definitions as local JSON files. Inspect opens the logs and outputs for a task or graph card. Continue retries an unfinished graph branch and carries forward its successful results and elapsed time. See the [graph guide](docs/graph-runner.md).
 

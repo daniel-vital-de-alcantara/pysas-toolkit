@@ -58,10 +58,6 @@ def execute(folder, runner=run_sas, event_sink=None):
         except Exception as exc:
             traceback.print_exc();return dict(status='FAILED',elapsed=0,message=str(exc),emitted=False)
     def artifacts(base,records,name,status,elapsed,start,*,root=False):
-        fields=['task_id','program','status','elapsed','message','path','kind','parent_id']
-        with (base/'run_summary.csv').open('w',encoding='utf-8',newline='') as output:
-            writer=csv.DictWriter(output,fieldnames=fields,extrasaction='ignore');writer.writeheader()
-            writer.writerows(dict(t,path=(folder/t['path']).relative_to(base).as_posix()) for t in records)
         with (base/'run.log').open('w',encoding='utf-8') as output:
             output.write(f'PySAS graph: {name}\nStatus: {status}\nElapsed: {elapsed:.1f}s\n')
             if plan.get('continued_from'):
@@ -84,6 +80,13 @@ def execute(folder, runner=run_sas, event_sink=None):
                     with log.open(encoding='utf-8') as source:shutil.copyfileobj(source,output,length=1024*1024)
                 else:output.write(task['message'])
         (base/'status.txt').write_text(f'source={name}\nstatus={status}\nstarted={datetime.fromtimestamp(start,timezone.utc).isoformat()}\nelapsed_seconds={elapsed}\n',encoding='utf-8')
+        # Inspectors use the summary as a signal that the branch log is ready.
+        fields=['task_id','program','status','elapsed','message','path','kind','parent_id']
+        summary=base/'run_summary.csv';pending_summary=base/'run_summary.csv.tmp'
+        with pending_summary.open('w',encoding='utf-8',newline='') as output:
+            writer=csv.DictWriter(output,fieldnames=fields,extrasaction='ignore');writer.writeheader()
+            writer.writerows(dict(t,path=(folder/t['path']).relative_to(base).as_posix()) for t in records)
+        pending_summary.replace(summary)
         result=base/'graph-result.json';temporary=result.with_suffix('.tmp')
         temporary.write_text(json.dumps(dict(status=status,elapsed=elapsed,parts=plan.get('parts',1),
                                             tasks=list(tasks.values()) if root else records),ensure_ascii=False,indent=2),encoding='utf-8')
