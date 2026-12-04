@@ -13,7 +13,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -352,16 +352,28 @@ class HttpTests(unittest.TestCase):
         connection.close()
         return result
 
-    def test_graph_awake_pulse_requires_token_and_leaves_keep_awake_off(self):
+    def test_graph_auto_click_requires_an_app_window_and_rechecks_before_keeping_awake(self):
+        path = '/api/graph-auto-click'
+        headers = {'X-PySAS-Token': self.server.token}
+        self.assertEqual(self.request('POST', path, '{}')[0], 403)
+        self.assertEqual(self.request('POST', path, '{}', headers)[0], 400)
         calls = []
         awake = ui.KeepAwake(lambda flags: calls.append(flags) or 1)
-        with patch.object(self.server.app, 'awake', awake):
-            self.assertEqual(self.request('POST', '/api/awake-pulse', '{}')[0], 403)
-            self.assertEqual(calls, [])
-            headers = {'X-PySAS-Token': self.server.token}
-            status, raw, _ = self.request('POST', '/api/awake-pulse', '{}', headers)
+        auto_click = Mock()
+        auto_click.prepare.return_value = 'hover'
+        auto_click.click.side_effect = [False, True]
+        with patch.object(self.server.app, 'awake', awake), patch.object(self.server.app, 'auto_click', auto_click):
+            status, raw, _ = self.request('POST', path, '{}', headers)
             self.assertEqual(status, 200, raw)
-            self.assertEqual(json.loads(raw), {'ok': True})
+            self.assertEqual(json.loads(raw), {'ticket': 'hover'})
+            self.assertEqual(calls, [])
+            status, raw, _ = self.request('POST', path, '{"ticket":"hover"}', headers)
+            self.assertEqual(status, 200, raw)
+            self.assertEqual(json.loads(raw), {'clicked': False})
+            self.assertEqual(calls, [])
+            status, raw, _ = self.request('POST', path, '{"ticket":"hover"}', headers)
+            self.assertEqual(status, 200, raw)
+            self.assertEqual(json.loads(raw), {'clicked': True})
             self.assertEqual(calls, [3])
             self.assertFalse(awake.status()['enabled'])
 

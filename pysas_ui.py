@@ -40,7 +40,7 @@ import ui_storage
 import windows_clipboard
 from ui_support import KeepAwake, receive_upload, UPLOAD_LIMIT, launch_app_window
 
-VERSION = "0.4.0-preview.47"
+VERSION = "0.4.0-preview.48"
 APP_DIR = Path(__file__).resolve().parent
 ACTIVE = {"RUNNING", "STOPPING"}
 TEXT_SUFFIXES = {".sas", ".log", ".txt", ".csv", ".tsv", ".json", ".html", ".htm", ".xml"}
@@ -119,6 +119,7 @@ class Workbench:
         self.startup_error = ""
         self.cache_lock = threading.RLock()
         self.awake = KeepAwake()
+        self.auto_click = None
         self.upload_lock = threading.Lock()
         self.uploading = False
         self.storage_busy = False
@@ -1225,6 +1226,7 @@ class Workbench:
                 "files": self.cached_listing("inventory", self.inventory, 30), "commands": commands[:200], "history": history,
                 "preferences": self.preferences(), "startup_error": self.startup_error,
                 "scan_errors": dict(self.cache_errors), "folders": self.folders(), "awake": self.awake.status(), "shared_work": self.shared_work(),
+                "graph_auto_click": self.auto_click is not None,
                 "remaining": remaining_work(commands, queued, samples, time.time()),
                 "migration": self.migration,
                 "data_locations": {"tasks": str(self.tasks), "settings": str(self.settings)},
@@ -1635,7 +1637,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             length = int(self.headers.get("Content-Length", "0"))
             url = urlsplit(self.path)
-            if url.path not in {'/api/task-graph-file', '/api/task-graph-history', '/api/awake-pulse'}:
+            if url.path not in {'/api/task-graph-file', '/api/task-graph-history', '/api/graph-auto-click'}:
                 self.server.app.invalidate_lists()
             if url.path == "/api/parameters/import":
                 if not 0 <= length <= ui_parameters.PARAMETER_LIMIT:
@@ -1769,8 +1771,21 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(self.server.app.update_folders(data))
             elif self.path == "/api/awake":
                 self.respond(self.server.app.awake.set(data.get("enabled")))
-            elif self.path == "/api/awake-pulse":
-                self.respond(self.server.app.awake.pulse())
+            elif self.path == "/api/graph-auto-click":
+                app = self.server.app
+                if app.auto_click is None or getattr(app, 'closing', False):
+                    raise ValueError('Open the PySAS Windows app to use auto-click.')
+                if 'ticket' not in data:
+                    self.respond({'ticket': app.auto_click.prepare()})
+                else:
+                    clicked = app.auto_click.click(data['ticket'])
+                    result = {'clicked': clicked}
+                    if clicked:
+                        try:
+                            app.awake.pulse()
+                        except (ValueError, OSError) as exc:
+                            result['power_error'] = str(exc)
+                    self.respond(result)
             elif self.path == '/api/project-name':
                 self.respond(ui_projects.rename(self.server.app, data))
                 self.server.app.invalidate_lists()
@@ -1922,6 +1937,8 @@ def main():
                 window_process = launch_app_window(url, server.app.storage / "app-profile")
                 if window_process is None:
                     raise RuntimeError("Install Microsoft Edge or Google Chrome, or use START_PYSAS_BROWSER.bat.")
+                from windows_app import AutoClick
+                server.app.auto_click = AutoClick(window_process)
                 threading.Thread(target=watch_window, args=(window_process,), daemon=True).start()
             else:
                 if not webbrowser.open(url):

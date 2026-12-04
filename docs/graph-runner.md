@@ -54,7 +54,7 @@ Circular dependencies, duplicate links, self-links and links to shared setup are
 - Press/release **Alt**, then **H → G → A** for Home → Arrange → Align. Follow with **A** for Auto, L/C/R for left/center/right, T/M/B for top/middle/bottom, H/V for horizontal/vertical distribution or S to select all. **Alt → H → G → F** fits; **Alt → W** opens View (I zooms in, O out, R resets). Escape goes back one menu level.
 - **Home** also contains Undo/Redo: Alt → H → U/R. Ctrl + S saves; Ctrl + Z / Ctrl + Shift + Z undo/redo graph edits outside text fields. Native text editing keeps its own undo. Alt → F opens File and shows shortcuts for its actions. Alt page commands remain available through X: C Canvas, T Task, B shared setup, L Link and R Run. R runs the selected task while its drawer is open; close it to use Run graph.
 
-Open **View → Auto-click card** (Alt → W → C) and leave the pointer inside its dashed area. That area receives one click every five seconds and shows the count. On Windows, each click refreshes the sleep and display idle timers. Moving away, switching tabs or losing window focus stops the timer. Move the pointer back into the area to restart it. Use **×** to close the card.
+Launch the Windows app with **START_PYSAS.bat**. Open **View → Auto-click card** (Alt → W → C) and leave the pointer inside its dashed area. The card sends a Windows mouse click every five seconds and counts the clicks Windows accepts. Each click also refreshes the sleep and display idle timers. Moving away, switching tabs or losing window focus stops the timer. Move the pointer back into the area to restart it. Use **×** to close the card.
 
 ## Connection and execution
 

@@ -68,7 +68,7 @@
   const histories=new Map();
   const autoClickCard=$('graph-auto-click'),autoClickPad=$('graph-auto-click-pad');
   const autoClickStatus=$('graph-auto-click-status'),autoClickCount=$('graph-auto-click-count');
-  let autoClickTimer=null,autoClickPoint=null,clicks=0,awakePending=false;
+  let autoClickTimer=null,autoClickPoint=null,clicks=0,autoClickPending=false;
   let gesture=null,ignoreClick=false,loading=false,graphLoad=null,lastGroup='',lastEdit=0,pendingImport=null,connectionToken=0,connectionState='idle',connectionError='',setupCollapsed=false,setupDrag=null,refreshShared=false;
   const getTask=key=>[...model.setup,...model.nodes].find(n=>n.id===(key||selected));
   const isSetup=key=>model.setup.some(n=>n.id===key);
@@ -584,37 +584,44 @@
     autoClickTimer=null;
     autoClickPoint=null;
     autoClickPad.classList.remove('is-active');
-    autoClickStatus.textContent='Hover here to start';
+    autoClickStatus.textContent=snapshot?.graph_auto_click?'Hover here to start':'Open the PySAS Windows app to use auto-click';
     autoClickStatus.removeAttribute('title');
   }
   function showAutoClick(open){
     stopAutoClick();
     autoClickCard.hidden=!open;
     $('graph-auto-click-toggle').setAttribute('aria-expanded',String(open));
-    if(open){clicks=0;autoClickCount.textContent='0 clicks';}
+    if(open){clicks=0;autoClickCount.textContent='0 Windows clicks';}
   }
   function canAutoClick(){
-    return activePage&&!autoClickCard.hidden&&autoClickPoint&&!document.hidden&&document.hasFocus()&&
+    return snapshot?.graph_auto_click&&activePage&&!autoClickCard.hidden&&autoClickPoint&&!document.hidden&&document.hasFocus()&&
       autoClickPad.contains(document.elementFromPoint(autoClickPoint.x,autoClickPoint.y));
   }
   function startAutoClick(event){
-    if(event.pointerType!=='mouse'||autoClickTimer!==null)return;
+    if(event.pointerType!=='mouse'||event.buttons||autoClickTimer!==null)return;
     autoClickPoint={x:event.clientX,y:event.clientY};
     if(!canAutoClick()){autoClickPoint=null;return;}
     autoClickPad.classList.add('is-active');
-    autoClickStatus.textContent='Clicking every 5 seconds';
+    autoClickStatus.textContent='Windows click every 5 seconds';
     const timer=setInterval(async()=>{
       if(autoClickTimer!==timer)return;
       if(!canAutoClick()){stopAutoClick();return;}
-      autoClickPad.click();
-      if(!snapshot?.awake?.supported||awakePending)return;
-      awakePending=true;
+      if(autoClickPending)return;
+      const point=autoClickPoint;
+      autoClickPending=true;
       try{
-        await host().request('/api/awake-pulse',{});
-        if(autoClickTimer===timer){autoClickStatus.textContent='Clicking every 5 seconds';autoClickStatus.removeAttribute('title');}
+        const {ticket}=await host().request('/api/graph-auto-click',{});
+        if(!ticket||autoClickTimer!==timer||autoClickPoint!==point||!canAutoClick())return;
+        const result=await host().request('/api/graph-auto-click',{ticket});
+        if(autoClickTimer!==timer||!result.clicked)return;
+        clicks++;
+        autoClickCount.textContent=clicks+(clicks===1?' Windows click':' Windows clicks');
+        autoClickStatus.textContent=result.power_error?'Clicks active · keep-awake unavailable':'Windows click every 5 seconds';
+        if(result.power_error)autoClickStatus.title=result.power_error;
+        else autoClickStatus.removeAttribute('title');
       }catch(e){
-        if(autoClickTimer===timer){autoClickStatus.textContent='Clicks active · keep-awake unavailable';autoClickStatus.title=e.message;}
-      }finally{awakePending=false;}
+        if(autoClickTimer===timer){stopAutoClick();autoClickStatus.textContent=e.message;}
+      }finally{autoClickPending=false;}
     },5000);
     autoClickTimer=timer;
   }
@@ -626,12 +633,7 @@
   });
   autoClickPad.addEventListener('pointerleave',stopAutoClick);
   autoClickPad.addEventListener('pointercancel',stopAutoClick);
-  autoClickPad.addEventListener('click',event=>{
-    event.stopPropagation();
-    if(event.isTrusted||autoClickTimer===null)return;
-    clicks++;
-    autoClickCount.textContent=clicks+(clicks===1?' click':' clicks');
-  });
+  autoClickPad.addEventListener('click',event=>event.stopPropagation());
   window.addEventListener('blur',stopAutoClick);
   window.addEventListener('pagehide',stopAutoClick);
   document.addEventListener('visibilitychange',()=>{if(document.hidden)stopAutoClick();});

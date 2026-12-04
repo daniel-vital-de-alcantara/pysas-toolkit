@@ -1,10 +1,12 @@
-"""Windows taskbar identity for the optional browser-hosted PySAS window."""
+"""Windows integration for the optional browser-hosted PySAS window."""
 from __future__ import annotations
 import ctypes as C
 from ctypes import wintypes as W
 import hashlib
 from functools import lru_cache
 from pathlib import Path
+import secrets
+import time
 import uuid
 import subprocess
 import sys
@@ -163,3 +165,103 @@ def close_windows(pid):
     user.PostMessageW.argtypes = [W.HWND, W.UINT, W.WPARAM, W.LPARAM]
     for hwnd in process_windows(pid):
         user.PostMessageW(hwnd, 0x10, 0, 0)  # WM_CLOSE, only this app's browser process.
+
+
+class MouseInput(C.Structure):
+    _fields_ = [('dx', W.LONG), ('dy', W.LONG), ('mouseData', W.DWORD), ('dwFlags', W.DWORD),
+                ('time', W.DWORD), ('dwExtraInfo', W.WPARAM)]
+
+
+class MouseEvent(C.Structure):
+    # MOUSEINPUT is the largest member of the Win32 INPUT union.
+    _fields_ = [('type', W.DWORD), ('mi', MouseInput)]
+
+
+class LastInputInfo(C.Structure):
+    _fields_ = [('cbSize', W.UINT), ('dwTime', W.DWORD)]
+
+
+@lru_cache(maxsize=1)
+def _mouse_api():
+    user = C.WinDLL('user32', use_last_error=True)
+    for name, args, result in (
+        ('GetForegroundWindow', [], W.HWND),
+        ('GetWindowThreadProcessId', [W.HWND, C.POINTER(W.DWORD)], W.DWORD),
+        ('GetPhysicalCursorPos', [C.POINTER(W.POINT)], W.BOOL),
+        ('WindowFromPhysicalPoint', [W.POINT], W.HWND),
+        ('GetAncestor', [W.HWND, W.UINT], W.HWND),
+        ('GetLastInputInfo', [C.POINTER(LastInputInfo)], W.BOOL),
+        ('GetAsyncKeyState', [C.c_int], C.c_short),
+        ('GetSystemMetrics', [C.c_int], C.c_int),
+        ('SendInput', [W.UINT, C.POINTER(MouseEvent), C.c_int], W.UINT),
+    ):
+        function = getattr(user, name)
+        function.argtypes = args
+        function.restype = result
+    return user
+
+
+class AutoClick:
+    """Send one click for a freshly confirmed hover in this Workbench window."""
+
+    def __init__(self, process):
+        self.process = process
+        self.lock = Lock()
+        self.pending = None
+        self.last_click = float('-inf')
+
+    def _target(self, user):
+        if self.process.poll() is not None:
+            return None
+        foreground = user.GetForegroundWindow()
+        owner = W.DWORD()
+        if not foreground or not user.GetWindowThreadProcessId(foreground, C.byref(owner)) or owner.value != self.process.pid:
+            return None
+        # Left, right, middle and extra buttons must all be released.
+        if any(user.GetAsyncKeyState(button) & 0x8000 for button in (1, 2, 4, 5, 6)):
+            return None
+        position = W.POINT()
+        if not user.GetPhysicalCursorPos(C.byref(position)):
+            return None
+        under_pointer = user.WindowFromPhysicalPoint(position)
+        if not under_pointer or user.GetAncestor(under_pointer, 2) != foreground:  # GA_ROOT
+            return None
+        activity = LastInputInfo(C.sizeof(LastInputInfo))
+        if not user.GetLastInputInfo(C.byref(activity)) or user.GetForegroundWindow() != foreground:
+            return None
+        return foreground, position.x, position.y, activity.dwTime
+
+    def prepare(self):
+        # The page checks its DOM hover again between this sample and click().
+        with self.lock:
+            self.pending = None
+            target = self._target(_mouse_api())
+            if target is None:
+                return None
+            ticket = secrets.token_urlsafe(16)
+            self.pending = ticket, target, time.monotonic() + 1
+            return ticket
+
+    def click(self, ticket):
+        with self.lock:
+            if self.pending is None or ticket != self.pending[0]:
+                return False
+            _, target, expires = self.pending
+            self.pending = None
+            now = time.monotonic()
+            if now > expires or now - self.last_click < 4:
+                return False
+            user = _mouse_api()
+            # SM_SWAPBUTTON selects the primary mouse button on left-handed setups.
+            down, up = (0x8, 0x10) if user.GetSystemMetrics(23) else (0x2, 0x4)
+            events = (MouseEvent * 2)(MouseEvent(mi=MouseInput(dwFlags=down)), MouseEvent(mi=MouseInput(dwFlags=up)))
+            if self._target(user) != target or time.monotonic() >= expires:
+                return False
+            self.last_click = time.monotonic()
+            size = C.sizeof(MouseEvent)
+            sent = user.SendInput(2, events, size)
+            if sent == 2:
+                return True
+            if sent == 1:
+                user.SendInput(1, C.byref(events[1]), size)
+            raise OSError('Windows did not complete the mouse click.')
