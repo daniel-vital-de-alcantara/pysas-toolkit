@@ -352,6 +352,19 @@ class HttpTests(unittest.TestCase):
         connection.close()
         return result
 
+    def test_graph_awake_pulse_requires_token_and_leaves_keep_awake_off(self):
+        calls = []
+        awake = ui.KeepAwake(lambda flags: calls.append(flags) or 1)
+        with patch.object(self.server.app, 'awake', awake):
+            self.assertEqual(self.request('POST', '/api/awake-pulse', '{}')[0], 403)
+            self.assertEqual(calls, [])
+            headers = {'X-PySAS-Token': self.server.token}
+            status, raw, _ = self.request('POST', '/api/awake-pulse', '{}', headers)
+            self.assertEqual(status, 200, raw)
+            self.assertEqual(json.loads(raw), {'ok': True})
+            self.assertEqual(calls, [3])
+            self.assertFalse(awake.status()['enabled'])
+
     def test_submit_ack_precedes_preparation_and_state_stop_remain_available(self):
         headers = {'X-PySAS-Token': self.server.token}
         self.assertEqual(self.request('POST', '/api/submit', '{"action":"bundle-pack"}')[0], 403)

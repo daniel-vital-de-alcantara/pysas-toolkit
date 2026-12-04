@@ -39,7 +39,7 @@ is required. Inaccessible members remain listed with unknown metadata; readable 
 with warnings and incomplete storage totals. Saved snapshots remain available offline and travel with saved-data
 backups; missing metadata is shown as unknown.
 
-The released command-line toolkit is version 0.3.18. The current UI preview is 0.4.0-preview.46.
+The released command-line toolkit is version 0.3.18. The current UI preview is 0.4.0-preview.47.
 
 Preview.46 saves Graph source paths and rereads them on open and run. Cards show live state alongside their last successful run, including elapsed time and completion date. See the [graph guide](docs/graph-runner.md).
 
@@ -289,7 +289,11 @@ start them immediately. Initialization uploads must be named `_*.sas`.
 **Keep PC awake** uses Windows' [SetThreadExecutionState API](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-setthreadexecutionstate)
 to prevent idle sleep and display timeout while enabled. It generates no input,
 does not prevent manual sleep, lid-close behavior or organization lock policies,
-and resets when the local server closes. It is not an autoclicker.
+and resets when the local server closes.
+
+**Graph → View → Auto-click card** opens a dedicated hover area. While the
+pointer stays inside it and Workbench has focus, it clicks the area every five
+seconds and refreshes the sleep and display idle timers on Windows.
 
 ## Enterprise Guide automation
 

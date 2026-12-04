@@ -40,7 +40,7 @@ import ui_storage
 import windows_clipboard
 from ui_support import KeepAwake, receive_upload, UPLOAD_LIMIT, launch_app_window
 
-VERSION = "0.4.0-preview.46"
+VERSION = "0.4.0-preview.47"
 APP_DIR = Path(__file__).resolve().parent
 ACTIVE = {"RUNNING", "STOPPING"}
 TEXT_SUFFIXES = {".sas", ".log", ".txt", ".csv", ".tsv", ".json", ".html", ".htm", ".xml"}
@@ -1635,7 +1635,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             length = int(self.headers.get("Content-Length", "0"))
             url = urlsplit(self.path)
-            if url.path not in {'/api/task-graph-file', '/api/task-graph-history'}:
+            if url.path not in {'/api/task-graph-file', '/api/task-graph-history', '/api/awake-pulse'}:
                 self.server.app.invalidate_lists()
             if url.path == "/api/parameters/import":
                 if not 0 <= length <= ui_parameters.PARAMETER_LIMIT:
@@ -1769,6 +1769,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(self.server.app.update_folders(data))
             elif self.path == "/api/awake":
                 self.respond(self.server.app.awake.set(data.get("enabled")))
+            elif self.path == "/api/awake-pulse":
+                self.respond(self.server.app.awake.pulse())
             elif self.path == '/api/project-name':
                 self.respond(ui_projects.rename(self.server.app, data))
                 self.server.app.invalidate_lists()

@@ -50,6 +50,14 @@ class KeepAwakeTests(unittest.TestCase):
             awake.set(True)
         self.assertFalse(awake.status()['enabled'])
 
+    def test_idle_pulse_is_one_shot(self):
+        calls = []
+        awake = KeepAwake(lambda flags: calls.append(flags) or 1)
+        self.assertEqual(awake.pulse(), {'ok': True})
+        self.assertEqual(calls, [0x00000003])
+        self.assertFalse(awake.status()['enabled'])
+        self.assertIsNone(awake.thread)
+
 
 class AppWindowTests(unittest.TestCase):
     def test_edge_is_preferred_and_duplicate_paths_are_removed(self):

@@ -66,6 +66,9 @@
   const history=new History(),editors=new Map();let documentRoot=empty(),trail=[],model=documentRoot,snapshot=null,selected=null,selectedEdge=null,linkFrom=null,drawer=null,dirty=false,filename='',editRevision=0,generation=0,opened=false,activePage=false;
   let selection=new Set(),focusedNode=null,lastRun=null,historyKey='';
   const histories=new Map();
+  const autoClickCard=$('graph-auto-click'),autoClickPad=$('graph-auto-click-pad');
+  const autoClickStatus=$('graph-auto-click-status'),autoClickCount=$('graph-auto-click-count');
+  let autoClickTimer=null,autoClickPoint=null,clicks=0,awakePending=false;
   let gesture=null,ignoreClick=false,loading=false,graphLoad=null,lastGroup='',lastEdit=0,pendingImport=null,connectionToken=0,connectionState='idle',connectionError='',setupCollapsed=false,setupDrag=null,refreshShared=false;
   const getTask=key=>[...model.setup,...model.nodes].find(n=>n.id===(key||selected));
   const isSetup=key=>model.setup.some(n=>n.id===key);
@@ -576,7 +579,64 @@
     positionPanel(menu,null,event.clientX||rect.left+30,event.clientY||rect.top+30);
     menu.querySelector('button:not(:disabled):not([hidden])')?.focus({preventScroll:true});
   }
-  function update(state,page){if(!state)return;snapshot=state;const previous=activePage;activePage=page==='graph';if(!activePage){if(previous)closeMenus();return;}$('stream-local-files').innerHTML=(state.files||[]).filter(path=>/\.sas$/i.test(path)).map(path=>`<option value="${E(path)}"></option>`).join('');if(refreshShared){refreshShared=false;before('shared-work');model.shared_work={...state.shared_work,enabled:model.shared_work.enabled};changed();}if(!opened){opened=true;if(!model.egp)loadConnection();}if(!globalThis.PySASKeys?.active)updateStatus();}
+  function stopAutoClick(){
+    if(autoClickTimer!==null)clearInterval(autoClickTimer);
+    autoClickTimer=null;
+    autoClickPoint=null;
+    autoClickPad.classList.remove('is-active');
+    autoClickStatus.textContent='Hover here to start';
+    autoClickStatus.removeAttribute('title');
+  }
+  function showAutoClick(open){
+    stopAutoClick();
+    autoClickCard.hidden=!open;
+    $('graph-auto-click-toggle').setAttribute('aria-expanded',String(open));
+    if(open){clicks=0;autoClickCount.textContent='0 clicks';}
+  }
+  function canAutoClick(){
+    return activePage&&!autoClickCard.hidden&&autoClickPoint&&!document.hidden&&document.hasFocus()&&
+      autoClickPad.contains(document.elementFromPoint(autoClickPoint.x,autoClickPoint.y));
+  }
+  function startAutoClick(event){
+    if(event.pointerType!=='mouse'||autoClickTimer!==null)return;
+    autoClickPoint={x:event.clientX,y:event.clientY};
+    if(!canAutoClick()){autoClickPoint=null;return;}
+    autoClickPad.classList.add('is-active');
+    autoClickStatus.textContent='Clicking every 5 seconds';
+    const timer=setInterval(async()=>{
+      if(autoClickTimer!==timer)return;
+      if(!canAutoClick()){stopAutoClick();return;}
+      autoClickPad.click();
+      if(!snapshot?.awake?.supported||awakePending)return;
+      awakePending=true;
+      try{
+        await host().request('/api/awake-pulse',{});
+        if(autoClickTimer===timer){autoClickStatus.textContent='Clicking every 5 seconds';autoClickStatus.removeAttribute('title');}
+      }catch(e){
+        if(autoClickTimer===timer){autoClickStatus.textContent='Clicks active · keep-awake unavailable';autoClickStatus.title=e.message;}
+      }finally{awakePending=false;}
+    },5000);
+    autoClickTimer=timer;
+  }
+  $('graph-auto-click-toggle').addEventListener('click',()=>showAutoClick(autoClickCard.hidden));
+  $('graph-auto-click-close').addEventListener('click',()=>{showAutoClick(false);focusCanvas();});
+  autoClickPad.addEventListener('pointerenter',startAutoClick);
+  autoClickPad.addEventListener('pointermove',event=>{
+    if(autoClickTimer!==null&&event.pointerType==='mouse')autoClickPoint={x:event.clientX,y:event.clientY};
+  });
+  autoClickPad.addEventListener('pointerleave',stopAutoClick);
+  autoClickPad.addEventListener('pointercancel',stopAutoClick);
+  autoClickPad.addEventListener('click',event=>{
+    event.stopPropagation();
+    if(event.isTrusted||autoClickTimer===null)return;
+    clicks++;
+    autoClickCount.textContent=clicks+(clicks===1?' click':' clicks');
+  });
+  window.addEventListener('blur',stopAutoClick);
+  window.addEventListener('pagehide',stopAutoClick);
+  document.addEventListener('visibilitychange',()=>{if(document.hidden)stopAutoClick();});
+
+  function update(state,page){if(!state)return;snapshot=state;const previous=activePage;activePage=page==='graph';if(!activePage){if(previous){stopAutoClick();closeMenus();}return;}$('stream-local-files').innerHTML=(state.files||[]).filter(path=>/\.sas$/i.test(path)).map(path=>`<option value="${E(path)}"></option>`).join('');if(refreshShared){refreshShared=false;before('shared-work');model.shared_work={...state.shared_work,enabled:model.shared_work.enabled};changed();}if(!opened){opened=true;if(!model.egp)loadConnection();}if(!globalThis.PySASKeys?.active)updateStatus();}
   globalThis.PySASGraph={helpers,update,focusCanvas,openMenu};renderCanvas();renderSetup();
   $('graph-add-task').addEventListener('click',()=>addTask());$('graph-add-graph').addEventListener('click',()=>addTask(false,null,true));$('graph-start-adding').addEventListener('click',()=>addTask());$('graph-add-setup').addEventListener('click',()=>addTask(true));
   $('graph-show-settings').addEventListener('click',()=>openDrawer('settings'));$('graph-close-drawer').addEventListener('click',closeDrawer);

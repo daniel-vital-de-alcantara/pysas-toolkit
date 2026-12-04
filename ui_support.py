@@ -9,6 +9,9 @@ from pathlib import Path
 
 UPLOAD_LIMIT = 512 * 1024 * 1024
 UPLOAD_EXTENSIONS = {'.sas', '.egp', '.xlsx', '.csv', '.txt', '.log', '.sasbundle'}
+ES_SYSTEM_REQUIRED = 0x00000001
+ES_DISPLAY_REQUIRED = 0x00000002
+ES_CONTINUOUS = 0x80000000
 
 
 def receive_upload(folder, name, stream, length):
@@ -55,6 +58,23 @@ class KeepAwake:
     def status(self):
         return {'supported': self.supported, 'enabled': self.enabled, 'error': self.error}
 
+    def _execution_state(self):
+        if self.set_state is not None:
+            return self.set_state
+        import ctypes
+        function = ctypes.windll.kernel32.SetThreadExecutionState
+        function.argtypes = [ctypes.c_uint]
+        function.restype = ctypes.c_uint
+        return function
+
+    def pulse(self):
+        """Reset the Windows sleep and display idle timers once."""
+        if not self.supported:
+            raise ValueError('Keep PC awake is available on Windows.')
+        if not self._execution_state()(ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED):
+            raise OSError('Windows did not accept the keep-awake request.')
+        return {'ok': True}
+
     def set(self, enabled):
         if not isinstance(enabled, bool):
             raise ValueError('Keep-awake must be true or false.')
@@ -74,14 +94,10 @@ class KeepAwake:
             ready = threading.Event()
             self.error = ''
             def run():
-                function = self.set_state
+                function = None
                 try:
-                    if function is None:
-                        import ctypes
-                        function = ctypes.windll.kernel32.SetThreadExecutionState
-                        function.argtypes = [ctypes.c_uint]
-                        function.restype = ctypes.c_uint
-                    if not function(0x80000003):
+                    function = self._execution_state()
+                    if not function(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED):
                         raise OSError('Windows did not accept the keep-awake request.')
                     self.enabled = True
                     ready.set()
@@ -90,7 +106,7 @@ class KeepAwake:
                     self.error = str(exc)
                 finally:
                     if self.enabled and function is not None:
-                        function(0x80000000)
+                        function(ES_CONTINUOUS)
                     self.enabled = False
                     ready.set()
             self.thread = threading.Thread(target=run, daemon=True)
