@@ -38,10 +38,10 @@ below. In PySAS, choose **Graph → File → Open JSON…**, then review and sav
 }
 ```
 
-Replace every example path and section with real ones. Files must be inside the
-app workspace or a folder configured under Settings → Folders. Use forward slashes
-in Windows paths, as above, or escape each backslash as `\\`. An EGP can be omitted
-while designing; choose an automatic/browsed connection before execution.
+Replace every example path and section with real ones. A SAS file can use any
+absolute path Workbench can read. Use the workspace or a configured input folder
+for the connection EGP. Use forward slashes in Windows paths, as above, or escape
+each backslash as `\\`. Choose a connection EGP before execution.
 
 ## Meaning of the fields
 
@@ -70,10 +70,9 @@ Each source row uses one of these authoring choices:
 - `source_kind: "inline"`, plus `name` and SAS `code` as a JSON string. Escape
   newlines as `\n`, double quotes as `\"`, and backslashes as `\\`.
 
-Source-row IDs are optional in this format; PySAS generates them. Files are read,
-hashed and scanned locally during import. The AI does **not** need file hashes or
-base64 assets. Missing/disallowed paths cause a clear import error: correct the
-paths or configure the input folder, then restore again. Import never starts SAS.
+Source-row IDs are optional. PySAS generates them and reads, hashes, and scans
+files locally during import. Use file paths in the JSON. Workbench highlights
+unreadable paths in the editor so they can be relinked.
 Embedded EGP program selection is available in the editor; use the editor to add
 those sources and save the graph JSON.
 

@@ -25,6 +25,7 @@ body.graph-page main:has(#graph-auto-click:not([hidden]))>#notice{bottom:158px}
 .taskgraph-node-main>small{font:600 9px/1.3 "Segoe UI",sans-serif;letter-spacing:.11em;color:#7b94a6}
 .taskgraph-node-main>strong{font-size:15px;font-weight:650;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .taskgraph-source-summary{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px;color:#607c8e}
+.source-original-path{display:block;margin:6px 0;color:#30546c;font-size:11px;overflow-wrap:anywhere;user-select:text}
 .taskgraph-node-status{display:grid;gap:3px;max-width:100%;font-size:10px;font-weight:600;color:#a27530;margin-top:auto}.taskgraph-node-status.ready{color:#2f805d}
 .taskgraph-card-result{display:flex;align-items:center;gap:5px;line-height:1.15;white-space:nowrap}
 .taskgraph-card-result time{color:#536f81;text-overflow:ellipsis;overflow:hidden}

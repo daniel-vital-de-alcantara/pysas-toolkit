@@ -12,7 +12,9 @@ Open **Graph** (Alt, G). The canvas fills the window beside the left navigation.
 - Drag a node to position it. Click another task while the drawer is open to switch its definition. **Edit task** or Enter opens the drawer; Close returns to the canvas. Duplicate retains source choices with fresh IDs; Delete also removes that task's arrows. Undo can restore deleted cards.
 - Use **＋ Shared setup** for special cards in the strip above the task area. Their sources are prepended before **every task**, in strip order, inside that task's submission. They are definitions, not independent jobs, and never have dependency arrows. Drag them to reorder or use Move earlier/later in their drawer. The strip can collapse when you need more room.
 
-Within a task or shared setup card, **Add file or code** stays below the last source. Use the grips or up/down buttons to order files and selected EGP programs. Link the original SAS file for an externally linked EGP program. **Open JSON**, **File → Refresh sources**, and Run reread linked files, including named sections and embedded programs in linked EGPs. Existing uploaded copies can be linked to their original files by choosing **Change…**. If a linked path is unavailable, the graph opens with that source marked for attention.
+Within a task or shared setup card, **Add file or code** stays below the last source. Use the grips or up/down buttons to order files and selected EGP programs. Link the original SAS file for an externally linked EGP program.
+
+A **SAS file** source can link to any absolute `.sas` path that Workbench can read. The original path appears on the canvas card and in its editor. **Edit task**, **Open JSON**, **File → Refresh sources**, and Run reread the saved file and check named sections against its current contents. Use **Change…** or **Link original file** to connect an older uploaded copy to its original. A missing file reports its path, and a removed section reports its name.
 
 ## Graphs inside graph cards
 
@@ -81,7 +83,7 @@ Cards show live status for their graph ID and card path. **Last success** uses t
 
 **Continue graph** is available in the inspector of a failed or stopped graph and in a failed graph card’s right-click menu. It saves a new attempt for that scope, preserves successful child outputs and elapsed time, and retries unfinished children in dependency order. Independent branches can keep running in the original orchestration. The new attempt includes a consolidated log and a link to inspect the previous attempt. Work blocked in the original outer run can be selected and launched from the canvas after the branch recovers.
 
-Continue uses the saved dependencies, inline code, EGP and shared WORK choices. It refreshes reachable linked SAS files for unfinished cards. Each card’s `stream.json` records its actual submission. **Run again** submits every task from the saved scope.
+Continue uses the saved dependencies, inline code, EGP and shared WORK choices. It rereads linked SAS files for unfinished cards. Each card’s `stream.json` records its actual submission. **Run again** submits every task from the saved scope.
 
 ## Align and distribute
 

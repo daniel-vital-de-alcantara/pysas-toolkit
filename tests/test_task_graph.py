@@ -143,6 +143,43 @@ class TaskGraphTests(unittest.TestCase):
         self.assertEqual(opened['id'],again['id'])
         authored['id']='monthly';self.assertEqual(graph.import_document(self.app,json.dumps(authored).encode())['id'],'monthly')
 
+    def test_external_sas_path_is_used_for_refresh_and_each_new_submission(self):
+        external = tempfile.TemporaryDirectory()
+        self.addCleanup(external.cleanup)
+        source = Path(external.name).resolve() / 'Monthly code.sas'
+        source.write_bytes(self.source.read_bytes())
+        value = self.populated()
+        row = value['nodes'][0]['rows'][1]
+        row['file'] = graph.read_sas(self.app, str(source), link=True)
+        definition = graph.file_definition(value)
+        self.assertEqual(definition['nodes'][0]['rows'][1]['file']['path'], str(source))
+        self.assertNotIn('assets', definition)
+        portable = legacy_portable(self.app, value)
+
+        source.write_text(self.source.read_text(encoding='utf-8').replace('%put &ids.;', '%put second;')
+                          + '\n* (please do not delete) section_start: New;\n%put new;\n* (please do not delete) section_end: New;',
+                          encoding='utf-8')
+        for draft in (graph.refresh(self.app, value), graph.import_document(self.app, portable)):
+            ref = draft['nodes'][0]['rows'][1]['file']
+            self.assertEqual(ref['origin_path'], str(source))
+            self.assertEqual(ref['sections'], ['Extract', 'New'])
+
+        for version, options in [('third', {}), ('fourth', {'task_id': 'Extract'})]:
+            source.write_text(f'* (please do not delete) section_start: Extract;\n%put {version};\n* (please do not delete) section_end: Extract;',
+                              encoding='utf-8')
+            folder, _, _ = graph.prepare(self.app, value, **options)
+            code = (folder / 'tasks/task_Extract/source.sas').read_text(encoding='utf-8')
+            self.assertIn(f'%put {version};', code)
+        source.write_text('%put section_removed;', encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, "section 'Extract'"):
+            graph.prepare(self.app, value, task_id='Extract')
+        source.unlink()
+        missing = graph.refresh(self.app, definition)['nodes'][0]['rows'][1]['file']
+        self.assertIn(str(source), missing['source_error'])
+        with self.assertRaises(ValueError) as error:
+            graph.prepare(self.app, value, task_id='Extract')
+        self.assertIn(str(source), str(error.exception))
+
     def test_saved_data_roundtrip_remaps_new_graph_refs_and_preserves_existing_graphs(self):
         upload=self.app.upload({'target':['stream'],'name':['source.sas']},io.BytesIO(b'%put restored;'),14)
         value=document();value['nodes']=[dict(id='A',name='A',x=0,y=0,rows=[dict(id='r',file=upload)])];seed_legacy_saved_graph(self.app,value)

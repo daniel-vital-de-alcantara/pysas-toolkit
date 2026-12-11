@@ -40,7 +40,7 @@ import ui_storage
 import windows_clipboard
 from ui_support import KeepAwake, receive_upload, UPLOAD_LIMIT, launch_app_window
 
-VERSION = "0.4.0-preview.48"
+VERSION = "0.4.0-preview.49"
 APP_DIR = Path(__file__).resolve().parent
 ACTIVE = {"RUNNING", "STOPPING"}
 TEXT_SUFFIXES = {".sas", ".log", ".txt", ".csv", ".tsv", ".json", ".html", ".htm", ".xml"}
@@ -204,8 +204,12 @@ class Workbench:
             atomic_json(self.root / ".pysas-locations.json", {key: str(value) for key, value in paths.items()})
         return {"message": "Data folders saved. Restart PySAS to load tasks and settings from these folders. Current and existing destination data have been preserved."}
 
-    def input_path(self, value):
-        path = self.resolve(value) if not Path(value).is_absolute() else Path(value).expanduser().resolve()
+    def input_path(self, value, *, external_sas=False):
+        requested = Path(value).expanduser() if external_sas else Path(value)
+        path = requested.resolve() if requested.is_absolute() else self.resolve(value)
+        if (external_sas and requested.is_absolute()
+                and requested.suffix.casefold() == path.suffix.casefold() == '.sas'):
+            return path
         roots = [self.root, self.tasks, self.settings, *(Path(p).resolve() for p in self.folders().values())]
         if not any(path.is_relative_to(root) for root in roots):
             raise ValueError("Select a file inside the workspace or a configured input folder.")
@@ -1637,7 +1641,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             length = int(self.headers.get("Content-Length", "0"))
             url = urlsplit(self.path)
-            if url.path not in {'/api/task-graph-file', '/api/task-graph-history', '/api/graph-auto-click'}:
+            if url.path not in {'/api/task-graph-file', '/api/task-graph-history', '/api/task-graph-source', '/api/graph-auto-click'}:
                 self.server.app.invalidate_lists()
             if url.path == "/api/parameters/import":
                 if not 0 <= length <= ui_parameters.PARAMETER_LIMIT:
@@ -1697,6 +1701,8 @@ class Handler(BaseHTTPRequestHandler):
             elif self.path == '/api/task-graph-file':
                 definition = ui_task_graph.file_definition(data.get('graph'))
                 self.respond((json.dumps(definition, ensure_ascii=False, indent=2)+'\n').encode('utf-8'))
+            elif self.path == '/api/task-graph-source':
+                self.respond(ui_task_graph.read_sas(self.server.app, data.get('path'), data.get('name', ''), link=data.get('link') is True))
             elif self.path == '/api/task-graph-browse':
                 if os.name != 'nt': raise ValueError('Enter the local source path to link a file on this computer.')
                 from windows_app import browse_source
@@ -1705,7 +1711,11 @@ class Handler(BaseHTTPRequestHandler):
                 if suffix not in ('.sas', '.egp'): raise ValueError('Choose a SAS or EGP source.')
                 path = browse_source(suffix, app.folders()['inputs'])
                 if path and Path(path).suffix.lower() != suffix: raise ValueError('Choose a '+suffix+' file.')
-                self.respond({'file': dict(ui_stream.describe(app, path), origin_path=str(app.input_path(path))) if path else None})
+                file = None
+                if path:
+                    file = (ui_task_graph.read_sas(app, path, link=True) if suffix == '.sas'
+                            else dict(ui_stream.describe(app, path), origin_path=str(app.input_path(path))))
+                self.respond({'file': file})
             elif self.path == '/api/task-graph-check':
                 graph = ui_task_graph.validate(data.get('graph'))
                 levels=list(ui_task_graph.levels(graph))

@@ -143,13 +143,22 @@ def asset_refs(graph):
 
 
 def assets(app, graph):
-    return ui_stream.assets(app, stream_document(graph), refs=asset_refs(graph))
+    return ui_stream.assets(app, stream_document(graph), refs=asset_refs(graph), external_sas=True)
+
+
+def read_sas(app, path, name='', *, link=False):
+    """Describe a graph source and resolve an explicit link to its full path."""
+    ref = ui_stream.file_ref({'path': path, 'name': name}, '.sas', allow_paths=True)
+    path = ref['path']
+    if link:
+        path = app.input_path(path, external_sas=True)
+    return ui_stream.describe(app, path, ref['name'], external_sas=True)
 
 
 def hydrate(app, graph):
     for ref, suffix in asset_refs(graph):
         try:
-            raw = ui_stream.read_asset(app, ref, suffix)
+            raw = ui_stream.read_asset(app, ref, suffix, external_sas=True)
             if suffix == '.sas': ref.update(ui_stream.scan_source(ui_stream._decode(raw)))
         except (OSError, ValueError) as exc: ref['source_error'] = str(exc)
     for row in all_rows(graph):
@@ -181,9 +190,9 @@ def migrate(app, value):
             row = dict(id=source_id, source_kind='file', file=None, mode='section' if item['section'] else 'lines' if item['row_start'] or item['row_end'] else 'whole',
                        section=item['section'], row_start=item['row_start'], row_end=item['row_end'], legacy_source=source['path'])
             try:
-                ref = ui_stream.describe(app, source['path'])
-                if source['type'] == 'file': row['file'] = ref
+                if source['type'] == 'file': row['file'] = read_sas(app, source['path'])
                 else:
+                    ref = ui_stream.describe(app, source['path'])
                     program, raw = egp_extract.read_program(io.BytesIO(ui_stream.read_asset(app, ref, '.egp')), source['program_id'], limit=ui_stream.SOURCE_LIMIT)
                     with app.upload_lock:
                         with app.lock:
@@ -233,7 +242,7 @@ def import_document(app, raw):
     if value.get('format') == 'pysas-graph-1': return migrate(app, value)
     if 'assets' in value:
         graph = validate(value, require_checksums=True)
-        ui_stream.import_assets(app, asset_refs(graph), value['assets'])
+        ui_stream.import_assets(app, asset_refs(graph), value['assets'], external_sas=True)
         value = graph
     return refresh(app, value)
 
@@ -259,7 +268,7 @@ def refresh(app, value, *, execution=False):
             else:
                 row.update(file=None,code='')
                 row['programs'] = [dict(program, file=None) for program in row['programs']]
-        updated = ui_stream.refresh_document(app, document, allow_paths=True, editing=not execution)
+        updated = ui_stream.refresh_document(app, document, allow_paths=True, editing=not execution, external_sas=True)
         level['egp'] = updated['egp']
         level['shared_work'] = updated['shared_work']
         for original,fresh in zip(local_rows(level),updated['rows']):
@@ -677,23 +686,19 @@ def continuation(app, relative, *, restart=False):
 
 
 def prepare_retry(app, before, target):
-    """Refresh reachable linked SAS files and keep the rest of the frozen stream inputs."""
+    """Refresh linked SAS paths and reuse the other frozen stream inputs."""
     document = ui_stream.validate(saved_json(before, 'stream-plan.json')['document'])
     changes = []
     for ref, suffix in ui_stream.asset_refs(document):
         ref['path'] = str(saved_member(before, ref['path']))
         if suffix != '.sas' or not ref.get('origin_path'): continue
-        try:
-            origin = app.input_path(ref['origin_path'])
-        except (ValueError, OSError):
-            continue
-        if not origin.is_file(): continue
-        fresh = ui_stream.describe(app, origin, ref['name'])
+        fresh = read_sas(app, ref['origin_path'], ref['name'])
         if fresh['sha256'] != ref['sha256']:
             ref.update(fresh)
             if ref['name'] not in changes: changes.append(ref['name'])
     if changes:
-        _, _, estimate = ui_stream.prepare(app, document, destination=target)
+        raw_assets = ui_stream.assets(app, document, external_sas=True)
+        _, _, estimate = ui_stream.prepare(app, document, destination=target, raw_assets=raw_assets)
         return dict(estimate=estimate, refreshed_sources=changes)
     target.mkdir(parents=True)
     for name in ('source.sas', 'stream.json', 'stream-plan.json'):

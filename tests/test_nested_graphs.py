@@ -3,6 +3,7 @@ import copy
 import io
 import json
 from pathlib import Path
+import tempfile
 import threading
 import time
 import unittest
@@ -198,8 +199,10 @@ class NestedGraphTests(unittest.TestCase):
         import pysas_ui as ui
         import ui_storage
 
-        linked=self.root/'retry.sas';linked.write_text('%put broken;',encoding='utf-8')
-        retry=fixtures.task('Retry');retry['rows']=[dict(id='linked',file=ui_stream.describe(self.app,linked))]
+        external = tempfile.TemporaryDirectory()
+        self.addCleanup(external.cleanup)
+        linked=Path(external.name).resolve()/'retry.sas';linked.write_text('%put broken;',encoding='utf-8')
+        retry=fixtures.task('Retry');retry['rows']=[dict(id='linked',file=graph.read_sas(self.app,str(linked),link=True))]
         saved=self.group('Saved',nodes=[fixtures.task('Seed')])
         value=copy.deepcopy(self.value)
         value['nodes']=[self.group('G',[saved,retry,fixtures.task('After')],edges=[{'from':'Saved','to':'Retry'},{'from':'Retry','to':'After'}]),fixtures.task('Sibling')]

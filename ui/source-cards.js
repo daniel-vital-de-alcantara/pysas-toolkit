@@ -16,7 +16,7 @@
     if(info&&(info.has_code===false||info.lines===0))return ['The source has no SAS code.'];
     return helpers().selectionErrors(unit,info);
   }
-  function rowIssues(row){
+  function rowIssues(row,forRun=false){
     if(row.source_kind==='inline')return row.code.trim()?unitIssues(row,row.analysis):['Enter SAS code.'];
     if(row.source_kind==='egp'){
       const errors=[];
@@ -26,9 +26,10 @@
       for(const program of row.programs)errors.push(...(program.file?unitIssues(program,program.file):[program.source_error||'Source is not loaded.']).map(error=>program.name+': '+error));
       return errors;
     }
-    return row.file?unitIssues(row,row.file):['Choose a SAS file.'];
+    if(!row.file)return ['Choose a SAS file.'];
+    return forRun?helpers().selectionErrors(row):unitIssues(row,row.file);
   }
-  function summary(row){return row.source_kind==='inline'?row.name||'Inline code':row.source_kind==='egp'?`${row.programs.length} EGP program${row.programs.length===1?'':'s'}`:row.file?.name||'SAS file needed';}
+  function summary(row){return row.source_kind==='inline'?row.name||'Inline code':row.source_kind==='egp'?`${row.programs.length} EGP program${row.programs.length===1?'':'s'}`:row.file?.origin_path||row.file?.name||'SAS file needed';}
   const loading=text=>`<span class="stream-loading"><i aria-hidden="true"></i>${E(text)}</span>`;
   function scopeMarkup(unit){
     const info=analysis(unit),sections=info?.sections||[],selected=chosen(unit),missing=selected.filter(name=>!sections.some(s=>s.toLowerCase()===name.toLowerCase()));
@@ -45,19 +46,44 @@
     const unit=id=>{for(const r of rows()){if(r.id===id)return r;const p=r.programs.find(p=>p.id===id);if(p)return p;}return null;};
     const before=key=>options.before?.(key),changed=()=>options.change?.(),signal=()=>options.status?.();
     function busy(){return [...views.values()].some(v=>!!v.loading);}
-    function issues(){return rows().flatMap((r,i)=>{const v=view(r.id),errors=[...rowIssues(r)];if(v.error)errors.unshift(v.error);if(v.loading)errors.unshift(v.loading);for(const p of r.programs){const pv=view(p.id);if(pv.error)errors.push(p.name+': '+pv.error);if(pv.loading)errors.unshift(p.name+': '+pv.loading);}return errors.map(error=>`Source ${i+1}: ${error}`);});}
+    function issues(forRun=false){return rows().flatMap((r,i)=>{const v=view(r.id),errors=[...rowIssues(r,forRun)];if(v.error)errors.unshift(v.error);if(v.loading)errors.unshift(v.loading);for(const p of r.programs){const pv=view(p.id);if(pv.error)errors.push(p.name+': '+pv.error);if(pv.loading)errors.unshift(p.name+': '+pv.loading);}return errors.map(error=>`Source ${i+1}: ${error}`);});}
     function focusState(){const e=document.activeElement;if(!root.contains(e))return null;return {row:e.closest('[data-source-row]')?.dataset.sourceRow,unit:e.closest('[data-source-unit]')?.dataset.sourceUnit,field:e.dataset.sourceField||e.dataset.unitField,action:e.dataset.sourceAction,section:e.dataset.unitSection,program:e.dataset.egpProgram,start:e.selectionStart,end:e.selectionEnd};}
     function restoreFocus(state){if(!state)return;let container=node(state.row);if(state.unit)container=[...root.querySelectorAll('[data-source-unit]')].find(e=>e.dataset.sourceUnit===state.unit)||container;const selectors=state.field?`[data-source-field="${state.field}"],[data-unit-field="${state.field}"]`:state.section?'[data-unit-section]':state.program?'[data-egp-program]':`[data-source-action="${state.action}"]`;let target=[...(container?.querySelectorAll(selectors)||[])].find(e=>state.section?e.dataset.unitSection===state.section:state.program?e.dataset.egpProgram===state.program:!e.disabled);target?.focus({preventScroll:true});try{if(state.start!=null)target?.setSelectionRange(state.start,state.end);}catch(_){} }
     function programMarkup(p,index,total){const v=view(p.id);return `<div class="source-program" data-source-unit="${E(p.id)}" data-key-row><div class="source-program-heading"><strong>${index+1}. ${E(p.name)}<small>${E(p.flow)}</small></strong><div><button class="subtle" type="button" data-source-action="program-up" ${index?'':'disabled'} aria-label="Move ${E(p.name)} earlier">↑</button><button class="subtle" type="button" data-source-action="program-down" ${index<total-1?'':'disabled'} aria-label="Move ${E(p.name)} later">↓</button><button class="subtle" type="button" data-source-action="program-remove" aria-label="Remove ${E(p.name)}">×</button></div></div>${v.loading?loading(v.loading):v.error?`<p class="inline-error">${E(v.error)} <button class="text-button" type="button" data-source-action="retry-program">Retry</button></p>`:p.file?scopeMarkup(p):'<p class="hint">Source not loaded.</p>'}</div>`;}
     function choices(r){const v=view(r.id),all=(v.catalog?.programs||[]).filter(p=>(!v.flow||p.flow===v.flow)&&(!v.search||p.name.toLowerCase().includes(v.search.toLowerCase())));return all.slice(0,v.visible).map(p=>`<label class="check"><input type="checkbox" data-egp-program="${E(p.id)}" ${r.programs.some(s=>s.program_id===p.id)?'checked':''} ${p.member?'':'disabled'}><span>${E(p.name)}<small>${E(p.flow)}${p.duplicate?' · '+E(p.id):''}${p.member?'':' · external source; browse the SAS file instead'}</small></span></label>`).join('')+(all.length>v.visible?'<button type="button" class="text-button" data-source-action="more">Show more</button>':'')+(!all.length?'<p class="hint">No matching embedded programs.</p>':'');}
     function catalog(r){const v=view(r.id);if(v.loading)return loading(v.loading);if(!v.catalog)return `<p class="hint">${v.error?E(v.error):'Choose a project to list process flows and programs.'} ${v.error?'<button class="text-button" type="button" data-source-action="read-project">Retry</button>':''}</p>`;return `<div class="source-filters"><label>Process flow<select data-source-field="flow"><option value="">All process flows</option>${[...new Set(v.catalog.programs.map(p=>p.flow))].map(name=>`<option ${name===v.flow?'selected':''}>${E(name)}</option>`).join('')}</select></label><label>Find program<input type="search" data-source-field="search" value="${E(v.search)}"></label></div><div class="source-catalog">${choices(r)}</div>${v.catalog.warnings?.length?`<details><summary>Project notes (${v.catalog.warnings.length})</summary><p class="hint">${v.catalog.warnings.map(E).join('<br>')}</p></details>`:''}`;}
-    function markup(r,index){let content='';if(r.source_kind==='file')content=`<input type="file" accept=".sas" data-source-file hidden><button type="button" class="secondary source-browse" data-source-action="browse">${r.file?E(r.file.name)+' · Change…':options.nativeBrowse()?'Browse SAS file…':'Upload SAS copy…'}</button><details class="source-local-path"><summary>${r.file?.origin_path?'Linked file · reread on Open and Run':r.file?'Saved copy · link original file':'Link local file'}</summary><label>Local SAS path<input data-source-field="local_path" value="${E(r.local_path||r.file?.origin_path||r.legacy_source||'')}" list="stream-local-files" placeholder="Workspace or configured input folder"></label><button type="button" class="secondary" data-source-action="link-file">Link file</button></details>${r.file?'<button type="button" class="text-button" data-source-action="refresh-source">Refresh source / sections</button>':''}${r.legacy_source&&!r.file?`<p class="hint">Previous source: ${E(r.legacy_source)}. Browse it to restore this card.</p>`:''}${r.file?`<div data-source-unit="${E(r.id)}">${scopeMarkup(r)}</div>`:''}`;
+    function fileMarkup(r){
+      const file=r.file,path=file?.origin_path;
+      const browse=file?`${E(file.name)} · Change…`:options.nativeBrowse()?'Browse SAS file…':'Upload SAS copy…';
+      return `<input type="file" accept=".sas" data-source-file hidden>
+        <button type="button" class="secondary source-browse" data-source-action="browse">${browse}</button>
+        ${path?`<code class="source-original-path" title="${E(path)}">${E(path)}</code>`:''}
+        <details class="source-local-path"><summary>${path?'Change linked path':file?'Saved copy · link original file':'Link original file'}</summary>
+          <label>Local SAS path<input data-source-field="local_path" value="${E(r.local_path??path??r.legacy_source??'')}" list="stream-local-files" placeholder="Full path to the original .sas file"></label>
+          <button type="button" class="secondary" data-source-action="link-file">Link file</button>
+        </details>
+        ${file?'<button type="button" class="text-button" data-source-action="refresh-source">Refresh source / sections</button>':''}
+        ${r.legacy_source&&!file?`<p class="hint">Previous source: ${E(r.legacy_source)}. Browse it to restore this card.</p>`:''}
+        ${file&&!file.source_error?`<div data-source-unit="${E(r.id)}">${scopeMarkup(r)}</div>`:''}`;
+    }
+    function markup(r,index){let content='';if(r.source_kind==='file')content=fileMarkup(r);
       else if(r.source_kind==='inline')content=`<label>Code name<input maxlength="120" data-source-field="name" value="${E(r.name)}" placeholder="Parameters or setup"></label><label>SAS code<textarea rows="4" spellcheck="false" class="stream-code-editor" data-source-field="code" placeholder="%let case_ids = ;">${E(r.code)}</textarea></label><div class="source-inline-scope" data-source-unit="${E(r.id)}" ${r.code.trim()?'':'hidden'}>${r.code.trim()?scopeMarkup(r):''}</div>`;
       else content=`<div class="source-project-buttons"><button type="button" class="secondary" data-source-action="use-connection">Use connection EGP</button><button type="button" class="secondary" data-source-action="browse-project">${options.nativeBrowse()?'Browse EGP…':'Upload EGP copy…'}</button><input type="file" accept=".egp" data-source-project hidden></div><small>${E(r.project?.name||'No project selected')}</small><div class="source-catalog-host">${catalog(r)}</div><div class="source-programs" data-key-list tabindex="0" aria-label="Selected program order">${r.programs.map((p,i)=>programMarkup(p,i,r.programs.length)).join('')}</div>`;
       return `<article class="source-card" data-source-row="${E(r.id)}" data-key-row><div class="source-heading"><span class="source-grip" draggable="true" title="Drag to reorder sources">⠿</span><strong>${index+1}</strong><label><span class="sr-only">Source type ${index+1}</span><select data-source-field="source_kind"><option value="file" ${r.source_kind==='file'?'selected':''}>SAS file</option><option value="inline" ${r.source_kind==='inline'?'selected':''}>Write code</option><option value="egp" ${r.source_kind==='egp'?'selected':''}>EGP programs</option></select></label><div><button type="button" class="subtle" data-source-action="up" ${index?'':'disabled'} aria-label="Move source ${index+1} earlier">↑</button><button type="button" class="subtle" data-source-action="down" ${index<rows().length-1?'':'disabled'} aria-label="Move source ${index+1} later">↓</button><button type="button" class="subtle" data-source-action="remove" aria-label="Remove source ${index+1}">×</button></div></div>${content}<div class="source-status" role="status"></div></article>`;
     }
-    function status(){if(!alive)return;for(const r of rows()){const e=node(r.id);if(!e)continue;const v=view(r.id),pending=v.loading||r.programs.some(p=>view(p.id).loading),errors=[v.error,...rowIssues(r),...r.programs.map(p=>view(p.id).error)].filter(Boolean);e.classList.toggle('source-ready',!pending&&!errors.length);e.classList.toggle('source-incomplete',!pending&&!!errors.length);e.setAttribute('aria-busy',String(!!pending));e.querySelector('.source-status').innerHTML=pending?loading(v.loading||'Extracting selected programs…'):errors.length?`<span class="stream-incomplete-label">○ ${E(errors[0])}</span>`:'<span class="stream-ready-label">✓ Defined</span>';}signal();}
-    function render(key){if(!alive)return;const saved=focusState();if(key&&node(key)){const r=row(key);node(key).outerHTML=markup(r,rows().indexOf(r));}else list.innerHTML=rows().map(markup).join('');globalThis.PySASKeys?.refreshLists();status();restoreFocus(saved);}
+    function status(){if(!alive)return;for(const r of rows()){const e=node(r.id);if(!e)continue;const v=view(r.id),pending=v.loading||r.programs.some(p=>view(p.id).loading),errors=[v.error,...rowIssues(r),...r.programs.map(p=>view(p.id).error)].filter(Boolean);e.classList.toggle('source-ready',!pending&&!errors.length);e.classList.toggle('source-incomplete',!pending&&!!errors.length);e.setAttribute('aria-busy',String(!!pending));if(r.source_kind==='file')e.querySelector('[data-source-unit]')?.toggleAttribute('hidden',!!pending);e.querySelector('.source-status').innerHTML=pending?loading(v.loading||'Extracting selected programs…'):errors.length?`<span class="stream-incomplete-label">○ ${E(errors[0])}</span>`:'<span class="stream-ready-label">✓ Defined</span>';}signal();}
+    function render(key){
+      if(!alive)return;
+      const saved=focusState(),element=key&&node(key);
+      if(element){
+        const pathOpen=element.querySelector('.source-local-path')?.open;
+        const r=row(key);
+        element.outerHTML=markup(r,rows().indexOf(r));
+        const details=node(key).querySelector('.source-local-path');
+        if(pathOpen&&details)details.open=true;
+      }else list.innerHTML=rows().map(markup).join('');
+      globalThis.PySASKeys?.refreshLists();status();restoreFocus(saved);
+    }
     function optionsFor(u){const element=[...root.querySelectorAll('[data-source-unit]')].find(e=>e.dataset.sourceUnit===u.id);if(!element)return;const saved=focusState();element.innerHTML=scopeMarkup(u);globalThis.PySASKeys?.refreshLists();status();restoreFocus(saved);}
     async function readProject(r){const v=view(r.id),token=++v.token;v.error='';v.loading='Reading process flows…';render(r.id);try{if(!r.project)throw Error('Choose a connection EGP in Graph settings, or browse one here.');const result=await background(options.request,{kind:'project',project:r.project});if(!alive||token!==v.token||!row(r.id))return;v.catalog=result.catalog;v.loading='';render(r.id);}catch(e){if(alive&&token===v.token&&row(r.id)){v.loading='';v.error=e.message;render(r.id);}}}
     async function readProgram(r,p){const v=view(p.id),token=++v.token;v.loading='Extracting code…';v.error='';render(r.id);try{const result=await background(options.request,{kind:'program',project:r.project,program_id:p.program_id});if(!alive||token!==v.token||!row(r.id)?.programs.includes(p))return;before('load-'+p.id);p.file=result.file;delete p.source_error;v.loading='';changed();render(r.id);}catch(e){if(alive&&token===v.token&&row(r.id)?.programs.includes(p)){v.loading='';v.error=e.message;render(r.id);}}}
@@ -86,11 +112,31 @@
       if(options.nativeBrowse())selectSource(r,project,async()=> (await options.request('/api/task-graph-browse',{suffix:project?'.egp':'.sas'})).file);
       else node(r.id).querySelector(project?'[data-source-project]':'[data-source-file]').click();
     }
-    async function refreshSource(r,link=false){const v=view(r.id),token=++v.token;v.loading='Reading source and sections…';v.error='';status();try{
-      const path=link?r.local_path||r.file?.origin_path:r.file?.origin_path||r.file?.path;if(!path)throw Error('Enter a local SAS path first.');
-      const ref=await options.request('/api/stream-file',{path,...(!link&&r.file?{name:r.file.name}:{})});if(!alive||token!==v.token||row(r.id)!==r)return;
-      before('refresh-'+r.id);r.file=link?{...ref,origin_path:ref.origin_path||path}:ref;delete r.legacy_source;v.loading='';changed();render(r.id);
-    }catch(e){if(alive&&token===v.token&&row(r.id)){v.loading='';v.error=e.message;status();}}}
+    function linkFile(r){
+      const path=(r.local_path??r.file?.origin_path??r.legacy_source??'').trim();
+      return selectSource(r,false,()=>{
+        if(!path)throw Error('Enter a local SAS path first.');
+        return options.request('/api/task-graph-source',{path,link:true});
+      },'Reading source and sections…');
+    }
+    async function refreshSource(r){
+      const file=r.file;
+      if(!file)return;
+      const v=view(r.id),token=++v.token;
+      v.loading='Reading source and sections…';v.error='';status();
+      try{
+        const ref=await options.request('/api/task-graph-source',{path:file.origin_path||file.path,name:file.name});
+        if(!alive||token!==v.token||row(r.id)!==r)return;
+        r.file=ref;
+      }catch(e){
+        if(!alive||token!==v.token||row(r.id)!==r)return;
+        r.file={...file,source_error:e.message};
+      }
+      v.loading='';render(r.id);
+    }
+    function refreshFiles(){
+      for(const r of rows())if(r.source_kind==='file'&&r.file&&!view(r.id).loading)refreshSource(r);
+    }
     function analyze(r){const v=view(r.id),token=++v.token;clearTimeout(v.timer);v.error='';v.loading=r.code.trim()?'Reading sections…':'';status();if(!r.code.trim()){r.analysis=null;const e=node(r.id)?.querySelector('.source-inline-scope');if(e)e.hidden=true;return;}v.timer=setTimeout(async()=>{try{const result=await options.request('/api/stream-analyze',{code:r.code});if(!alive||token!==v.token||!row(r.id))return;r.analysis=result;v.loading='';const e=node(r.id)?.querySelector('.source-inline-scope');if(e){e.hidden=false;optionsFor(r);}status();}catch(e){if(alive&&token===v.token&&row(r.id)){v.loading='';v.error=e.message;status();}}},300);}
     function onField(event){const e=event.target,r=row(e.closest('[data-source-row]')?.dataset.sourceRow);if(!r)return;
       if(e.hasAttribute('data-source-file')||e.hasAttribute('data-source-project')){chooseFile(r,e.files[0],e.hasAttribute('data-source-project'));e.value='';return;}
@@ -99,18 +145,20 @@
       if(e.dataset.unitSection){before('scope-'+u.id);const names=analysis(u)?.sections||[],chosenSet=new Set(chosen(u).map(s=>s.toLowerCase()));if(e.checked)chosenSet.add(e.dataset.unitSection.toLowerCase());else chosenSet.delete(e.dataset.unitSection.toLowerCase());u.sections=names.filter(s=>chosenSet.has(s.toLowerCase()));u.section='';changed();status();return;}
       if(e.dataset.unitField){const key=e.dataset.unitField;before('scope-'+u.id);u[key]=key.startsWith('row_')?(e.value===''?null:Number(e.value)):e.value;changed();if(key==='mode')optionsFor(u);else status();return;}
       const key=e.dataset.sourceField;if(!key)return;
+      if(key==='local_path'){r.local_path=e.value;return;}
       if(key==='flow'||key==='search'){view(r.id)[key]=e.value;view(r.id).visible=100;node(r.id).querySelector('.source-catalog').innerHTML=choices(r);return;}
       before('source-'+r.id+'-'+key);r[key]=e.value;changed();
       if(key==='source_kind'){const v=view(r.id);v.token++;clearTimeout(v.timer);v.loading='';v.error='';render(r.id);if(r.source_kind==='egp'){if(!r.project)r.project=clone(options.connection()||null);readProject(r);}else if(r.source_kind==='inline'&&r.code.trim())analyze(r);}
       else if(key==='code')analyze(r);else status();
     }
     root.addEventListener('change',onField);
-    root.addEventListener('input',event=>{const e=event.target;if(['code','name','search'].includes(e.dataset.sourceField)||e.dataset.unitField?.startsWith('row_'))onField(event);});
+    root.addEventListener('input',event=>{const e=event.target;if(['code','name','search','local_path'].includes(e.dataset.sourceField)||e.dataset.unitField?.startsWith('row_'))onField(event);});
     root.addEventListener('click',event=>{const button=event.target.closest('[data-source-action]');if(!button||button.disabled)return;const action=button.dataset.sourceAction;
       if(action==='add'){before('add-source');rows().push(helpers().row());changed();render();list.lastElementChild?.querySelector('[data-source-action="browse"]').focus();return;}
       const r=row(button.closest('[data-source-row]')?.dataset.sourceRow);if(!r)return;
       if(action==='browse'){browse(r,false);return;}
-      if(action==='link-file'||action==='refresh-source'){refreshSource(r,action==='link-file');return;}
+      if(action==='link-file'){linkFile(r);return;}
+      if(action==='refresh-source'){refreshSource(r);return;}
       if(action==='browse-project'){browse(r,true);return;}
       if(action==='read-project'){readProject(r);return;}
       if(action==='more'){view(r.id).visible+=100;node(r.id).querySelector('.source-catalog').innerHTML=choices(r);return;}
@@ -127,7 +175,7 @@
     root.addEventListener('drop',event=>{const target=event.target.closest('[data-source-row]');if(!dragged||!target)return;event.preventDefault();const from=row(dragged),to=row(target.dataset.sourceRow);if(from&&to&&from!==to){before('reorder-sources');rows().splice(rows().indexOf(from),1);rows().splice(rows().indexOf(to)+(target.classList.contains('source-drop-after')?1:0),0,from);changed();}dragged=null;render();});
     root.addEventListener('dragend',()=>{dragged=null;for(const e of list.children)e.classList.remove('source-drop-before','source-drop-after');});
     render();for(const r of rows()){if(r.source_kind==='egp'&&r.project){readProject(r);for(const p of r.programs)if(!Number.isInteger(p.file?.lines))readProgram(r,p);}if(r.source_kind==='inline'&&r.code.trim()&&!r.analysis)analyze(r);if(r.source_kind==='file'&&r.file&&(!Number.isInteger(r.file.lines)||r.file.source_error))refreshSource(r);}
-    return {root,render,issues,busy,destroy(){alive=false;for(const v of views.values())clearTimeout(v.timer);views.clear();}};
+    return {root,render,issues,busy,refreshFiles,destroy(){alive=false;for(const v of views.values())clearTimeout(v.timer);views.clear();}};
   }
   globalThis.PySASSourceCards={create,background,upload,rowIssues,summary,scope:unit=>helpers().scope(unit)};
 })();

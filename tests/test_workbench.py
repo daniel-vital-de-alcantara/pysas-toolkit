@@ -403,12 +403,22 @@ class HttpTests(unittest.TestCase):
         headers={'X-PySAS-Token':self.server.token}
         status,raw,response_headers=self.request('GET','/api/task-graph-manual')
         self.assertEqual(status,200,raw);self.assertIn('attachment',response_headers['Content-Disposition']);self.assertIn(b'pysas-task-graph-authoring-1',raw)
-        source=self.root/'source.sas';source.write_text('* (please do not delete) section_start: First;\n%put first;\n* (please do not delete) section_end: First;')
+        external = tempfile.TemporaryDirectory()
+        self.addCleanup(external.cleanup)
+        source = Path(external.name).resolve() / 'Project code.sas'
+        source.write_text('* (please do not delete) section_start: First;\n%put first;\n* (please do not delete) section_end: First;')
         value=dict(format=ui_task_graph.AUTHORING_FORMAT,name='AI',setup=[],nodes=[dict(id='A',name='A',rows=[dict(file=str(source),mode='section',sections=['First'])])],edges=[])
         with patch.object(self.server.app,'launch',side_effect=AssertionError('Import/refresh cannot execute')):
             status,raw,_=self.request('POST','/api/task-graph-import',json.dumps(value),headers);self.assertEqual(status,200,raw);document=json.loads(raw)['graph']
             self.assertEqual(document['nodes'][0]['rows'][0]['file']['sections'],['First'])
             source.write_text('* (please do not delete) section_start: Second;\n%put second;\n* (please do not delete) section_end: Second;')
+            path_payload = json.dumps({'path': str(source), 'link': True})
+            status, raw, _ = self.request('POST', '/api/task-graph-source', path_payload, headers)
+            self.assertEqual(status, 200, raw)
+            self.assertEqual(json.loads(raw)['origin_path'], str(source))
+            self.assertEqual(json.loads(raw)['sections'], ['Second'])
+            self.assertEqual(self.request('POST', '/api/stream-file', path_payload, headers)[0], 400)
+            self.assertEqual(self.request('POST', '/api/task-graph-source', path_payload)[0], 403)
             status,raw,_=self.request('POST','/api/task-graph-refresh',json.dumps({'graph':document}),headers);self.assertEqual(status,200,raw)
             updated=json.loads(raw)['graph'];self.assertEqual(updated['nodes'][0]['rows'][0]['file']['sections'],['Second']);self.assertEqual(updated['nodes'][0]['rows'][0]['sections'],['First'])
         self.assertEqual(self.request('GET','/graph-layout.js')[0],200)
@@ -526,10 +536,13 @@ class HttpTests(unittest.TestCase):
         value['edges'].append({'from':'B','to':'A'})
         self.assertEqual(self.request('POST','/api/task-graph-check',json.dumps({'graph':value}),headers)[0],400)
 
-    def test_graph_browse_returns_an_original_path_and_handles_cancel(self):
+    def test_graph_browse_links_an_external_original_path_and_handles_cancel(self):
         from types import SimpleNamespace
 
-        source=(self.root/'linked.sas').resolve();source.write_text('%put linked;',encoding='utf-8')
+        external = tempfile.TemporaryDirectory()
+        self.addCleanup(external.cleanup)
+        source = Path(external.name).resolve() / 'Linked project.SAS'
+        source.write_text('%put linked;', encoding='utf-8')
         headers={'X-PySAS-Token':self.server.token};payload=json.dumps({'suffix':'.sas'})
         self.assertEqual(self.request('POST','/api/task-graph-browse',payload)[0],403)
         with patch('pysas_ui.os',SimpleNamespace(name='nt',path=os.path)),patch('windows_app.browse_source',side_effect=[str(source),None]):

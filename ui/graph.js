@@ -77,7 +77,17 @@
   function changed(){dirty=true;editRevision++;updateStatus();}
   function change(fn,key=''){before(key);fn();changed();renderCanvas();renderSetup();renderDependencies();}
   const editorKey=(id,path=trail)=>JSON.stringify([...path,id]);
-  function taskIssues(n,path=trail){if(!n.name.trim())return ['Give this task a name.'];if(isGraph(n)){if(!n.graph.nodes.length)return ['Add tasks to the inner graph.'];return [...n.graph.setup,...n.graph.nodes].flatMap(child=>taskIssues(child,[...path,n.id]).map(error=>child.name+': '+error));}if(!n.rows.length)return ['Add a source card.'];if(n.export_tables&&n.consolidate_tables&&snapshot?.openpyxl===false)return ['Install openpyxl to combine exported tables.'];const editor=editors.get(editorKey(n.id,path));return editor?editor.issues():n.rows.flatMap((r,i)=>cards().rowIssues(r).map(error=>`Source ${i+1}: ${error}`));}
+  function taskIssues(n,path=trail,forRun=false){
+    if(!n.name.trim())return ['Give this task a name.'];
+    if(isGraph(n)){
+      if(!n.graph.nodes.length)return ['Add tasks to the inner graph.'];
+      return [...n.graph.setup,...n.graph.nodes].flatMap(child=>taskIssues(child,[...path,n.id],forRun).map(error=>child.name+': '+error));
+    }
+    if(!n.rows.length)return ['Add a source card.'];
+    if(n.export_tables&&n.consolidate_tables&&snapshot?.openpyxl===false)return ['Install openpyxl to combine exported tables.'];
+    const editor=editors.get(editorKey(n.id,path));
+    return editor?editor.issues(forRun):n.rows.flatMap((r,i)=>cards().rowIssues(r,forRun).map(error=>`Source ${i+1}: ${error}`));
+  }
   function pending(){return loading||!!graphLoad||[...editors.values()].some(editor=>editor.busy());}
   function setGraphLoad(text){
     $('graph-loading-text').textContent=text;
@@ -219,8 +229,8 @@
     const issues=[];if(!snapshot?.windows)issues.push('SAS execution requires Windows with Enterprise Guide.');
     const ids=scopeIds(target),selectedTasks=ids?model.nodes.filter(n=>ids.includes(n.id)):model.nodes;
     if(!selectedTasks.length)issues.push(ids?'Select tasks to run.':'Add a task to run.');
-    for(let i=0;i<=trail.length;i++)for(const n of levelAt(documentRoot,trail.slice(0,i)).setup)for(const error of taskIssues(n,trail.slice(0,i)))issues.push(n.name+': '+error);
-    for(const n of selectedTasks)for(const error of taskIssues(n))issues.push(n.name+': '+error);
+    for(let i=0;i<=trail.length;i++)for(const n of levelAt(documentRoot,trail.slice(0,i)).setup)for(const error of taskIssues(n,trail.slice(0,i),true))issues.push(n.name+': '+error);
+    for(const n of selectedTasks)for(const error of taskIssues(n,trail,true))issues.push(n.name+': '+error);
     function connections(nodes,path){const context=effectiveAt(documentRoot,path);for(const n of nodes){if(isGraph(n))connections(n.graph.nodes,[...path,n.id]);else if(!context.egp||context.egp.source_error)issues.push(n.name+': '+(context.egp?.source_error||'choose a ready connection EGP in Graph settings.'));}}
     connections(selectedTasks,trail);
     if(connectionState==='loading')issues.push('Wait for the connection EGP to finish loading.');
@@ -328,11 +338,11 @@
     const focus=document.activeElement?.closest('[data-graph-node]')?.dataset.graphNode;
     if(!model.nodes.some(n=>n.id===focusedNode))focusedNode=null;
     $('graph-nodes').innerHTML=model.nodes.map(n=>{const group=isGraph(n),errors=taskIssues(n),description=group?`${n.graph.nodes.length} cards · ${n.graph.edges.length} links · Double-click to open`:n.rows.map(cards().summary).join(' → '),parents=model.edges.filter(e=>e.to===n.id).length;
-      return `<article class="taskgraph-node ${group?'taskgraph-group':''} ${selection.has(n.id)?'selected':''} ${linkFrom===n.id?'link-source':''}" data-graph-node="${E(n.id)}"><button type="button" class="taskgraph-port input-port" data-port="in" aria-label="Make ${E(n.name)} depend on another task" title="Prerequisite input"></button><button type="button" class="taskgraph-node-main" data-graph-focus tabindex="${(focusedNode||model.nodes[0]?.id)===n.id?'0':'-1'}" aria-pressed="${selection.has(n.id)}"><small>${group?'◇ GRAPH · '+n.graph.nodes.length+' CARD'+(n.graph.nodes.length===1?'':'S'):'TASK · '+n.rows.length+' SOURCE'+(n.rows.length===1?'':'S')}</small><strong>${E(n.name||'Untitled task')}</strong><span class="taskgraph-source-summary">${E(description||'Add code to this task')}</span><span class="taskgraph-node-status ${errors.length?'':'ready'}">${errors.length?'○ Needs definition':'✓ Defined'}</span></button><div class="taskgraph-node-footer"><span>${parents?parents+' prerequisite'+(parents===1?'':'s'):'Starts when ready'}</span><div><button type="button" data-edit-task="${E(n.id)}">${group?'Edit':'Edit task ↗'}</button>${group?`<button type="button" data-open-graph="${E(n.id)}">Open graph ↗</button>`:''}<button type="button" data-inspect-card hidden aria-label="Inspect ${E(n.name)}">Inspect ↗</button></div></div><button type="button" class="taskgraph-port output-port" data-port="out" aria-label="Link from ${E(n.name)} to a dependent task" title="Drag to a dependent task, or click to link"></button></article>`;}).join('');
+      return `<article class="taskgraph-node ${group?'taskgraph-group':''} ${selection.has(n.id)?'selected':''} ${linkFrom===n.id?'link-source':''}" data-graph-node="${E(n.id)}"><button type="button" class="taskgraph-port input-port" data-port="in" aria-label="Make ${E(n.name)} depend on another task" title="Prerequisite input"></button><button type="button" class="taskgraph-node-main" data-graph-focus tabindex="${(focusedNode||model.nodes[0]?.id)===n.id?'0':'-1'}" aria-pressed="${selection.has(n.id)}"><small>${group?'◇ GRAPH · '+n.graph.nodes.length+' CARD'+(n.graph.nodes.length===1?'':'S'):'TASK · '+n.rows.length+' SOURCE'+(n.rows.length===1?'':'S')}</small><strong>${E(n.name||'Untitled task')}</strong><span class="taskgraph-source-summary" title="${E(description)}">${E(description||'Add code to this task')}</span><span class="taskgraph-node-status ${errors.length?'':'ready'}">${errors.length?'○ Needs definition':'✓ Defined'}</span></button><div class="taskgraph-node-footer"><span>${parents?parents+' prerequisite'+(parents===1?'':'s'):'Starts when ready'}</span><div><button type="button" data-edit-task="${E(n.id)}">${group?'Edit':'Edit task ↗'}</button>${group?`<button type="button" data-open-graph="${E(n.id)}">Open graph ↗</button>`:''}<button type="button" data-inspect-card hidden aria-label="Inspect ${E(n.name)}">Inspect ↗</button></div></div><button type="button" class="taskgraph-port output-port" data-port="out" aria-label="Link from ${E(n.name)} to a dependent task" title="Drag to a dependent task, or click to link"></button></article>`;}).join('');
     for(const n of model.nodes){const element=$('graph-nodes').querySelector(`[data-graph-node="${n.id}"]`);element.style.left=n.x+'px';element.style.top=n.y+'px';}
     $('graph-empty').hidden=!!model.nodes.length;renderEdges();camera();updateStatus();if(focus)$('graph-nodes').querySelector(`[data-graph-node="${focus}"] [data-graph-focus]`)?.focus({preventScroll:true});
   }
-  function renderSetup(){const inherited=trail.flatMap((_,i)=>levelAt(documentRoot,trail.slice(0,i)).setup.map(n=>n.name));$('graph-inherited-setup').hidden=!inherited.length;$('graph-inherited-setup').textContent=inherited.length?'Inherited setup runs first: '+inherited.join(' → '):'';const list=$('graph-setup-list');$('graph-setup-count').textContent=model.setup.length;$('graph-setup-strip').classList.toggle('is-empty',!model.setup.length);$('graph-setup-strip').classList.toggle('is-collapsed',setupCollapsed);$('graph-toggle-setup').setAttribute('aria-expanded',String(!setupCollapsed));list.innerHTML=model.setup.length?model.setup.map((n,i)=>`<button class="taskgraph-setup-card ${selected===n.id?'selected':''}" data-key-row data-graph-setup="${E(n.id)}" draggable="true" type="button"><span class="taskgraph-setup-number">${i+1}</span><span><strong>${E(n.name||'Shared setup')}</strong><small>${E(n.rows.map(cards().summary).join(' → ')||'Add setup code')}</small></span><span class="taskgraph-setup-state">${taskIssues(n).length?'○':'✓'}</span></button>`).join(''):'<button type="button" class="taskgraph-setup-empty" data-add-setup>＋ Add libraries, macros or parameters</button>';globalThis.PySASKeys?.refreshLists();}
+  function renderSetup(){const inherited=trail.flatMap((_,i)=>levelAt(documentRoot,trail.slice(0,i)).setup.map(n=>n.name));$('graph-inherited-setup').hidden=!inherited.length;$('graph-inherited-setup').textContent=inherited.length?'Inherited setup runs first: '+inherited.join(' → '):'';const list=$('graph-setup-list');$('graph-setup-count').textContent=model.setup.length;$('graph-setup-strip').classList.toggle('is-empty',!model.setup.length);$('graph-setup-strip').classList.toggle('is-collapsed',setupCollapsed);$('graph-toggle-setup').setAttribute('aria-expanded',String(!setupCollapsed));list.innerHTML=model.setup.length?model.setup.map((n,i)=>`<button class="taskgraph-setup-card ${selected===n.id?'selected':''}" data-key-row data-graph-setup="${E(n.id)}" draggable="true" type="button"><span class="taskgraph-setup-number">${i+1}</span><span><strong>${E(n.name||'Shared setup')}</strong><small title="${E(n.rows.map(cards().summary).join(' → '))}">${E(n.rows.map(cards().summary).join(' → ')||'Add setup code')}</small></span><span class="taskgraph-setup-state">${taskIssues(n).length?'○':'✓'}</span></button>`).join(''):'<button type="button" class="taskgraph-setup-empty" data-add-setup>＋ Add libraries, macros or parameters</button>';globalThis.PySASKeys?.refreshLists();}
   function renderDependencies(){const n=getTask();if(!n||drawer!=='task')return;const setup=isSetup(n.id);$('graph-dependencies').hidden=setup;$('graph-output-options').hidden=setup||isGraph(n);$('graph-setup-order').hidden=!setup;
     if(setup){const index=model.setup.indexOf(n);$('graph-setup-earlier').disabled=index===0;$('graph-setup-later').disabled=index===model.setup.length-1;return;}
     const incoming=model.edges.filter(e=>e.to===n.id);$('graph-node-dependencies').innerHTML=incoming.length?incoming.map(e=>`<div class="taskgraph-dependency-row"><span>${E(getTask(e.from).name)}</span><button type="button" class="subtle" data-remove-link="${E(e.from)}" aria-label="Remove prerequisite ${E(getTask(e.from).name)}">×</button></div>`).join(''):'<p class="hint">No prerequisites. Shared setup still applies.</p>';
@@ -401,14 +411,19 @@
   }
   function openDrawer(kind,key){closeMenus();drawer=kind;$('graph-drawer').hidden=false;$('page-graph').classList.add('drawer-open');$('graph-settings-panel').hidden=kind!=='settings';$('graph-task-panel').hidden=kind!=='task';$('graph-edge-panel').hidden=kind!=='edge';
     if(kind==='settings'){const context=effectiveAt(documentRoot,trail);$('graph-drawer-eyebrow').textContent=trail.length?'INNER GRAPH':'GRAPH';$('graph-drawer-title').textContent='Graph settings';$('graph-name').value=model.name;$('graph-workers').value=model.workers;$('graph-server-program').value=context.server_program;$('graph-shared-work').checked=context.shared_work.enabled;$('graph-shared-info').textContent=context.shared_work.path?`${context.shared_work.libref} · ${context.shared_work.path}`:'Configure the server path in shared WORK settings.';$('graph-connection-options').open=!context.egp;$('graph-name').focus();}
-    if(kind==='task'){select(key);if(!getTask())return;fillTask(getTask());$('graph-task-name').focus();}
+    if(kind==='task'){select(key);if(!getTask())return;fillTask(getTask(),true);$('graph-task-name').focus();}
     if(kind==='edge'){$('graph-drawer-eyebrow').textContent='DEPENDENCY';$('graph-drawer-title').textContent='Prerequisite → dependent';$('graph-edge-label').textContent=getTask(selectedEdge.from).name+' → '+getTask(selectedEdge.to).name;$('graph-remove-edge').focus();}
     updateStatus();
   }
-  function fillTask(n){
+  function fillTask(n,refresh=false){
     const setup=isSetup(n.id),group=isGraph(n);$('graph-task-panel').dataset.task=n.id;$('graph-drawer-eyebrow').textContent=setup?'SHARED SETUP':group?'GRAPH CARD':'TASK';$('graph-drawer-title').textContent=setup?'Before every task':group?'Nested graph':'Task definition';$('graph-task-name').value=n.name;
     $('graph-task-context').textContent=setup?'Prepended before every task, including inner tasks in graph cards.':group?'All inner tasks must succeed before this card releases downstream work.':'Sources run together in this order as one task. Dependency arrows connect whole tasks.';
-    $('graph-group-panel').hidden=!group;$('graph-task-sources').hidden=group;if(!group)$('graph-task-sources').replaceChildren(editorFor(n).root);
+    $('graph-group-panel').hidden=!group;$('graph-task-sources').hidden=group;
+    if(!group){
+      const editor=editorFor(n);
+      $('graph-task-sources').replaceChildren(editor.root);
+      if(refresh)editor.refreshFiles();
+    }
     $('graph-run-task').parentElement.hidden=setup;$('graph-run-task').textContent=group?'Run this graph only ↗':'Run this task only ↗';
     if(!group)for(const [id,key] of [['graph-task-html','export_html'],['graph-task-tables','export_tables'],['graph-task-consolidate','consolidate_tables']])$(id).checked=n[key];
     renderDependencies();
@@ -457,7 +472,7 @@
     if(wasEdge){if(drawer==='edge')hideDrawer();renderEdges();}
     if(drawer==='task'){
       if(!selected)hideDrawer();
-      else if($('graph-task-panel').dataset.task!==selected)fillTask(getTask());
+      else if($('graph-task-panel').dataset.task!==selected)fillTask(getTask(),true);
     }
     drawSelection();
     updateStatus();

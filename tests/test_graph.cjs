@@ -36,7 +36,10 @@ function harness(t,{automatic=true}={}){
   w.confirm=()=>true;
   w.XMLHttpRequest=class{constructor(){this.upload={};this.status=200;}open(method,url){this.url=url;}setRequestHeader(key,value){assert.equal(key,'X-PySAS-Token');assert.equal(value,'csrf');}send(file){uploads.push({url:this.url,file});setImmediate(()=>{const finish=result=>{this.responseText=JSON.stringify(result);this.onload();};this.upload.onprogress?.({lengthComputable:true,loaded:1,total:1});if(xhrHandler)return xhrHandler(this.url,file,finish);finish(this.url==='/api/task-graph-import'?{graph:clone(imported)}:ref(file.name));});}};
   const host={request:async(url,data)=>{requests.push({url,data:data?clone(data):null});if(deferred.has(url)){const fn=deferred.get(url);deferred.delete(url);return fn(data);}if(failure)throw Error(failure);
-      if(url==='/api/stream-file')return {...ref(data.path.split('/').at(-1)),...(data.name?{name:data.name}:{}),origin_path:data.path};
+      if(url==='/api/task-graph-source'){
+        const name=data.path.split(/[\\/]/).at(-1);
+        return {...ref(name),path:data.path,name:data.name||name,...(/^(?:[a-z]:[\\/]|[\\/])/i.test(data.path)?{origin_path:data.path}:{})};
+      }
       if(url==='/api/task-graph-refresh')return {graph:data.graph};
       if(url==='/api/submit')return {id:'graph-run-1'};
       if(url==='/api/stop')return {ok:true};
@@ -203,7 +206,7 @@ test('restored file references without section metadata are scanned before they 
 test('file refresh revalidates selected sections and a late result cannot replace a newer upload',async t=>{
   const {$,start,add,upload,rows,change,sourceInfo,setDefer,ref,save}=harness(t);await start();add();await upload(rows()[0].querySelector('[data-source-file]'),'old.sas');await settle(()=>!$('graph-save').disabled);change(rows()[0].querySelector('[data-unit-field="mode"]'),'section');
   sourceInfo.set('old.sas',{sections:['Latest'],sha256:'b'.repeat(64)});rows()[0].querySelector('[data-source-action="refresh-source"]').click();await settle(()=>rows()[0].querySelector('[data-unit-section="Latest"]'));
-  let finish;setDefer('/api/stream-file',()=>new Promise(resolve=>{finish=()=>resolve(ref('old.sas'));}));rows()[0].querySelector('[data-source-action="refresh-source"]').click();await settle(()=>finish);await upload(rows()[0].querySelector('[data-source-file]'),'new.sas');finish();await settle(()=>!$('graph-save').disabled);
+  let finish;setDefer('/api/task-graph-source',()=>new Promise(resolve=>{finish=()=>resolve(ref('old.sas'));}));rows()[0].querySelector('[data-source-action="refresh-source"]').click();await settle(()=>finish);await upload(rows()[0].querySelector('[data-source-file]'),'new.sas');finish();await settle(()=>!$('graph-save').disabled);
   assert.equal((await save()).nodes[0].rows[0].file.name,'new.sas');assert.equal(rows()[0].querySelector('[data-unit-section="Latest"]'),null);
 });
 
@@ -477,15 +480,37 @@ test('reopening a graph shows its live card and saved success with elapsed time 
   nodes()[0].querySelector('[data-inspect-card]').click();assert.equal(requests.at(-1).path,previous.path);
 });
 
-test('Windows Browse links the original SAS path and leaves the upload input unused',async t=>{
-  const {$,start,add,rows,save,snapshot,requests,uploads}=harness(t);
+test('Windows Browse shows the original SAS path and Edit rereads its current sections',async t=>{
+  const {w,$,start,add,rows,nodes,change,save,snapshot,requests,uploads,sourceInfo}=harness(t);
   await start();snapshot.windows=true;add('SAS source');
   rows()[0].querySelector('[data-source-action="browse"]').click();
   await settle(()=>rows()[0].textContent.includes('linked.sas'));
   const saved=await save();
-  assert.equal(saved.nodes[0].rows[0].file.origin_path,'C:/code/linked.sas');
+  const original='C:/code/linked.sas';
+  assert.equal(saved.nodes[0].rows[0].file.origin_path,original);
+  assert.equal(nodes()[0].querySelector('.taskgraph-source-summary').textContent,original);
+  assert.equal(rows()[0].querySelector('.source-original-path').textContent,original);
   assert.deepEqual(requests.find(r=>r.url==='/api/task-graph-browse').data,{suffix:'.sas'});
   assert.deepEqual(uploads,[]);
+  change(rows()[0].querySelector('[data-unit-field="mode"]'),'section');
+  const section=rows()[0].querySelector('[data-unit-section="Extract"]');
+  section.checked=true;
+  section.dispatchEvent(new w.Event('change',{bubbles:true}));
+  await save();
+  $('graph-close-drawer').click();
+  sourceInfo.set('linked.sas',{sections:['Latest'],sha256:'c'.repeat(64)});
+  nodes()[0].querySelector('[data-edit-task]').click();
+  await settle(()=>!!rows()[0].querySelector('[data-unit-section="Latest"]'));
+  assert.equal(rows()[0].querySelector('[data-unit-section="Extract"]'),null);
+  assert.match(rows()[0].textContent,/Unavailable sections: Extract/);
+  assert.deepEqual(requests.filter(r=>r.url==='/api/task-graph-source').at(-1).data,{path:original,name:'linked.sas'});
+  assert.doesNotMatch($('graph-save-state').textContent,/Unsaved/);
+  assert.equal($('graph-run-task').disabled,false);
+  $('graph-run-task').click();
+  await settle(()=>requests.some(r=>r.url==='/api/submit'));
+  const submission=requests.find(r=>r.url==='/api/submit').data.graph.nodes[0].rows[0];
+  assert.deepEqual(submission.sections,['Extract']);
+  assert.equal(submission.file.origin_path,original);
 });
 
 test('auto-click requests Windows input only for a hover that stays on the focused card',async t=>{

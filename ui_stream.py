@@ -154,39 +154,49 @@ def asset_refs(document):
             if program["file"]: yield program["file"], ".sas"
 
 
-def describe(app, path, name=None):
-    path = app.input_path(str(path))
+def describe(app, path, name=None, *, external_sas=False):
+    requested = str(path)
+    path = app.input_path(requested, external_sas=external_sas)
     suffix = path.suffix.lower()
-    if suffix not in {".sas", ".egp"} or not path.is_file() or path.is_symlink():
+    allowed = {'.sas'} if external_sas else {'.sas', '.egp'}
+    if suffix not in allowed or not path.is_file() or path.is_symlink():
+        if external_sas:
+            raise ValueError(f'Cannot read {path} as a SAS file. Check the path and read access.')
         raise ValueError("Choose an existing SAS or EGP file.")
     if path.stat().st_size > (SOURCE_LIMIT if suffix == ".sas" else EGP_LIMIT):
         raise ValueError("Run stream accepts SAS files up to 16 MB and EGP templates up to 64 MB.")
     raw = path.read_bytes()
     result = dict(path=app.relative(path) or str(path), name=name or path.name, sha256=hashlib.sha256(raw).hexdigest())
     result.update(modified=path.stat().st_mtime, checked_at=time.time())
-    if not path.is_relative_to(app.tasks) and not path.is_relative_to(app.storage): result['origin_path'] = str(path)
+    if ((external_sas and Path(requested).expanduser().is_absolute())
+            or (not path.is_relative_to(app.tasks) and not path.is_relative_to(app.storage))):
+        result['origin_path'] = str(path)
     if suffix == ".sas":
         text = _decode(raw)
         result.update(scan_source(text))
     return result
 
 
-def refresh_document(app, value, *, allow_paths=False, editing=False):
+def refresh_document(app, value, *, allow_paths=False, editing=False, external_sas=False):
     """Refresh known paths, retaining scope/order; uploads remain explicit copies."""
     document = validate(value, allow_paths=allow_paths)
     if not editing:
         document['shared_work'] = dict(app.shared_work(), enabled=document['shared_work']['enabled'])
     linked, snapshots, changed_projects = {}, {}, set()
     def refresh_file(ref, suffix):
+        graph_sas = external_sas and suffix == '.sas'
         origin = ref.get('origin_path')
         if not origin:
-            path = app.input_path(ref['path'])
-            if not path.is_relative_to(app.tasks) and not path.is_relative_to(app.storage): origin = str(path)
+            path = app.input_path(ref['path'], external_sas=graph_sas)
+            outside_copies = not path.is_relative_to(app.tasks) and not path.is_relative_to(app.storage)
+            if outside_copies or (graph_sas and Path(ref['path']).expanduser().is_absolute()):
+                origin = str(path)
+                ref['origin_path'] = origin
         if origin or allow_paths:
             path = origin or ref['path']
             key = path, suffix
             if key not in linked:
-                description = describe(app, path)
+                description = describe(app, path, external_sas=graph_sas)
                 if Path(description['name']).suffix.lower() != suffix: raise ValueError('Choose a '+suffix+' file.')
                 linked[key] = description
             ref.update(linked[key], name=ref['name'])
@@ -249,8 +259,8 @@ def refresh_document(app, value, *, allow_paths=False, editing=False):
     return document
 
 
-def read_asset(app, ref, suffix):
-    path = app.input_path(ref["path"])
+def read_asset(app, ref, suffix, *, external_sas=False):
+    path = app.input_path(ref['path'], external_sas=external_sas and suffix == '.sas')
     if not path.is_file() or path.suffix.lower() != suffix or path.stat().st_size > (SOURCE_LIMIT if suffix == ".sas" else EGP_LIMIT):
         raise ValueError(ref["name"] + ": source is missing or too large. Choose the file again.")
     raw = path.read_bytes()
@@ -259,11 +269,11 @@ def read_asset(app, ref, suffix):
     return raw
 
 
-def assets(app, document, *, refs=None):
+def assets(app, document, *, refs=None, external_sas=False):
     result, sas_size, total = {}, 0, 0
     for ref, suffix in (asset_refs(document) if refs is None else refs):
         if ref["sha256"] in result: continue
-        raw = read_asset(app, ref, suffix)
+        raw = read_asset(app, ref, suffix, external_sas=external_sas)
         if suffix == ".sas": sas_size += len(raw)
         total += len(raw)
         if sas_size > SOURCE_LIMIT: raise ValueError("The stream's distinct SAS files exceed 16 MB in total.")
@@ -315,7 +325,11 @@ def compose(app, value, *, require_egp=False, raw_assets=None):
                              row_start=unit["row_start"] if unit["mode"] == "lines" else None,
                              row_end=unit["row_end"] if unit["mode"] == "lines" else None)
             try: selected = select_graph_text(text, selection)
-            except ValueError as exc: raise ValueError(f"Card {index}: {exc}") from exc
+            except ValueError as exc:
+                context = f"Card {index}, section {section!r}" if section else f"Card {index}"
+                path = (unit.get('file') or {}).get('origin_path') if origin == 'file' else None
+                location = f" ({path})" if path else ""
+                raise ValueError(f"{context}: {exc}{location}") from exc
             if not selected.strip(): raise ValueError(f"Card {index}: the selected code is empty.")
             scope = "Section " + section if section else f"Lines {unit['row_start'] or 1}–{unit['row_end'] or 'end'}" if unit["mode"] == "lines" else "Whole file"
             caption = (name + " · " + scope).replace("*/", "* /")
@@ -364,7 +378,7 @@ def import_document(app, raw):
     return document
 
 
-def import_assets(app, refs, encoded):
+def import_assets(app, refs, encoded, *, external_sas=False):
     """Validate the whole asset set before writing; also used by nested graphs."""
     refs = list(refs)
     if not isinstance(encoded, dict): raise ValueError("Portable stream JSON is missing its embedded files.")
@@ -400,7 +414,7 @@ def import_assets(app, refs, encoded):
                     # Portable templates keep their embedded copies when the
                     # original PC/path is unavailable. Existing local links stay live.
                     if ref.get('origin_path'):
-                        try: linked = app.input_path(ref['origin_path']).is_file()
+                        try: linked = app.input_path(ref['origin_path'], external_sas=external_sas and suffix == '.sas').is_file()
                         except (OSError, ValueError): linked = False
                         if not linked: ref.pop('origin_path', None)
                     if Path(ref["name"]).suffix.lower() == ".sas":
