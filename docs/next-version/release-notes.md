@@ -1,7 +1,8 @@
-# PySAS Workbench 0.4.0-preview.49
+# PySAS Workbench 0.4.0-preview.50
 
-Extract **PySAS-Workbench-Python-0.4.0-preview.49.zip** completely and open **START_PYSAS.bat**. SAS execution uses your Windows Enterprise Guide setup and Python 3.10 or later.
+Extract **PySAS-Workbench-Python-0.4.0-preview.50.zip** completely and open **START_PYSAS.bat**. SAS execution uses your Windows Enterprise Guide setup and Python 3.10 or later.
 
-**Graph** shows the original SAS path on the card and in its editor. **Edit**, **Refresh sources**, and **Run** reread the saved file, including readable files outside the workspace. Use **Change…** or **Link original file** to reconnect an older uploaded copy to the file you edit.
+- Use **Ctrl+C** and **Ctrl+V**, or **Copy selected** and **Paste cards** in the Graph context menu, to copy cards between graph levels and PySAS windows. Copies retain their inline code, nested graphs, and links between cards copied together. Linked SAS and EGP sources must be accessible from the destination workspace.
+- Graph cards show **Critical path** using the latest successful task times along the longest dependency chain, including tasks completed in separate attempts. The latest attempt's elapsed time remains visible separately.
 
-[Graph guide](https://github.com/daniel-vital-de-alcantara/pysas-toolkit/blob/v0.4.0-preview.49/docs/graph-runner.md)
+[Graph guide](https://github.com/daniel-vital-de-alcantara/pysas-toolkit/blob/v0.4.0-preview.50/docs/graph-runner.md)

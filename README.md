@@ -39,7 +39,7 @@ is required. Inaccessible members remain listed with unknown metadata; readable 
 with warnings and incomplete storage totals. Saved snapshots remain available offline and travel with saved-data
 backups; missing metadata is shown as unknown.
 
-The released command-line toolkit is version 0.3.18. The current UI preview is 0.4.0-preview.49.
+The released command-line toolkit is version 0.3.18. The current UI preview is 0.4.0-preview.50.
 
 Graph cards show linked SAS paths and reread the saved file on Edit, Refresh sources, and Run, including files outside the workspace. Cards show live state alongside their last successful run, with elapsed time and completion date. [Graph guide](docs/graph-runner.md)
 

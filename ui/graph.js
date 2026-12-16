@@ -2,6 +2,7 @@
 (function () {
   'use strict';
   const FORMAT='pysas-task-graph-2',WIDTH=264,HEIGHT=158;
+  const CLIPBOARD_FORMAT='pysas-graph-clipboard-1';
   const geometry=globalThis.PySASGraphLayout||(typeof require==='function'?require('./graph-layout.js'):null);
   const clone=value=>JSON.parse(JSON.stringify(value));
   const E=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -48,8 +49,82 @@
   function nearest(nodes,id,key){const current=nodes.find(n=>n.id===id);if(!current)return nodes[0]?.id;const horizontal=['ArrowLeft','ArrowRight'].includes(key),sign=['ArrowLeft','ArrowUp'].includes(key)?-1:1;return nodes.filter(n=>n!==current&&((horizontal?n.x-current.x:n.y-current.y)*sign)>0).sort((a,b)=>{const score=n=>Math.abs(horizontal?n.x-current.x:n.y-current.y)+2*Math.abs(horizontal?n.y-current.y:n.x-current.x);return score(a)-score(b);})[0]?.id||id;}
   function duplicate(model,key){const next=clone(model),original=[...next.nodes,...next.setup].find(n=>n.id===key);if(!original)return next;const copy=clone(original);copy.id=identifier('task_');copy.name=(copy.name+' copy').slice(0,120);copy.x+=45;copy.y+=45;if(isGraph(copy)){for(const {graph} of levels(copy.graph))graph.id=identifier('g_');copy.graph.name=copy.name;}for(const r of copy.rows){r.id=identifier('s_');for(const p of r.programs)p.id=identifier('p_');}(next.setup.includes(original)?next.setup:next.nodes).push(copy);return next;}
   function clean(model){const next=clone(model),ref=value=>value?{path:value.path,name:value.name,sha256:value.sha256,...(value.origin_path?{origin_path:value.origin_path}:{})}:null;for(const {graph} of levels(next)){graph.format=FORMAT;graph.egp=ref(graph.egp);for(const n of [...graph.setup,...graph.nodes])for(const r of n.rows){delete r.analysis;delete r.local_path;r.file=ref(r.file);r.project=ref(r.project);for(const p of r.programs)p.file=ref(p.file);}}return next;}
+  function copyCards(model,ids){
+    const picked=new Set(ids);
+    const nodes=model.nodes.filter(node=>picked.has(node.id));
+    const setup=model.setup.filter(node=>picked.has(node.id));
+    if(!nodes.length&&!setup.length)return '';
+    const edges=model.edges.filter(edge=>picked.has(edge.from)&&picked.has(edge.to));
+    return JSON.stringify({format:CLIPBOARD_FORMAT,graph:clean({...empty(),nodes,setup,edges})});
+  }
+  function readCards(text){
+    if(!text?.includes(CLIPBOARD_FORMAT))return null;
+    let payload;
+    try{payload=JSON.parse(text);}catch(_){throw Error('The copied PySAS cards could not be read.');}
+    if(payload?.format!==CLIPBOARD_FORMAT)return null;
+    const graph=validate(payload.graph);
+    if(!graph.nodes.length&&!graph.setup.length)throw Error('The clipboard has no graph cards.');
+    return graph;
+  }
+  function placeCards(root,path,fragment,point){
+    const inserted=clone(fragment);
+    for(const {graph} of levels(inserted)){
+      const ids=new Map();
+      graph.id=identifier('g_');
+      for(const node of [...graph.nodes,...graph.setup]){
+        const id=identifier(isGraph(node)?'graph_':'task_');
+        ids.set(node.id,id);
+        node.id=id;
+        for(const row of node.rows){
+          row.id=identifier('s_');
+          for(const program of row.programs)program.id=identifier('p_');
+        }
+      }
+      graph.edges=graph.edges.map(({from,to})=>({from:ids.get(from),to:ids.get(to)}));
+    }
+
+    const candidate=clone(root),target=levelAt(candidate,path);
+    if(inserted.nodes.length){
+      const xs=inserted.nodes.map(node=>node.x),ys=inserted.nodes.map(node=>node.y);
+      const left=Math.min(...xs),top=Math.min(...ys),right=Math.max(...xs),bottom=Math.max(...ys);
+      let dx,dy;
+      for(let offset=0;offset<=225;offset+=45){
+        dx=Math.round(Math.max(-100000-left,Math.min(100000-right,point.x-left+offset)));
+        dy=Math.round(Math.max(-100000-top,Math.min(100000-bottom,point.y-top+offset)));
+        const occupied=inserted.nodes.some(node=>target.nodes.some(other=>
+          Math.abs(node.x+dx-other.x)<35&&Math.abs(node.y+dy-other.y)<35));
+        if(!occupied)break;
+      }
+      for(const node of inserted.nodes){node.x+=dx;node.y+=dy;}
+    }
+    target.nodes.push(...inserted.nodes);
+    target.setup.push(...inserted.setup);
+    target.edges.push(...inserted.edges);
+    validate(candidate);
+    return inserted;
+  }
   function edgePath(a,b,nodes=[],lane=0){return geometry.route(a,b,nodes,lane).path;}
   function fitView(nodes,width,height){if(!nodes.length)return {x:50,y:210,zoom:1};const left=Math.min(...nodes.map(n=>n.x)),top=Math.min(...nodes.map(n=>n.y)),right=Math.max(...nodes.map(n=>n.x+WIDTH)),bottom=Math.max(...nodes.map(n=>n.y+HEIGHT)),zoom=Math.max(.25,Math.min(1.2,(width-80)/(right-left),(height-90)/(bottom-top)));return {x:(width-(right-left)*zoom)/2-left*zoom,y:200+(height-(bottom-top)*zoom)/2-top*zoom,zoom};}
+  function criticalPath(graph,path,elapsedFor){
+    if(!graph.nodes.length)return null;
+    const prerequisites=new Map(graph.nodes.map(node=>[node.id,[]]));
+    for(const {from,to} of graph.edges)prerequisites.get(to).push(from);
+    const durations=new Map(),totals=new Map();
+    function finish(id){
+      if(totals.has(id))return totals.get(id);
+      const parents=prerequisites.get(id).map(finish),elapsed=durations.get(id);
+      const total=elapsed+Math.max(0,...parents);
+      totals.set(id,total);
+      return total;
+    }
+    for(const node of graph.nodes){
+      const branch=[...path,node.id];
+      const elapsed=isGraph(node)?criticalPath(node.graph,branch,elapsedFor):elapsedFor(branch);
+      if(!Number.isFinite(elapsed)||elapsed<0)return null;
+      durations.set(node.id,elapsed);
+    }
+    return Math.max(...graph.nodes.map(node=>finish(node.id)));
+  }
   const relativeTime=new Intl.RelativeTimeFormat(undefined,{numeric:'auto'});
   function runAge(finished,now){
     const elapsed=Math.max(0,now-finished);
@@ -59,12 +134,12 @@
     return 'Just now';
   }
   class History{constructor(){this.before=[];this.after=[];}push(model){this.before.push(clone(model));while(this.before.length>30||this.before.length>1&&JSON.stringify(this.before).length>24*1024*1024)this.before.shift();this.after=[];}undo(model){if(!this.before.length)return model;this.after.push(clone(model));return this.before.pop();}redo(model){if(!this.after.length)return model;this.before.push(clone(model));return this.after.pop();}}
-  const helpers={FORMAT,WIDTH,HEIGHT,source,task,empty,isGraph,graphCard,levelAt,levels,effectiveAt,validate,order,link,remove,related,arrange,align,nearest,duplicate,clean,edgePath,fitView,runAge,History};
+  const helpers={FORMAT,WIDTH,HEIGHT,source,task,empty,isGraph,graphCard,levelAt,levels,effectiveAt,validate,order,link,remove,related,arrange,align,nearest,duplicate,clean,copyCards,readCards,placeCards,edgePath,fitView,criticalPath,runAge,History};
   globalThis.PySASGraph={helpers};if(typeof module!=='undefined')module.exports=helpers;
   if(typeof document==='undefined'||!document.getElementById('graph-canvas'))return;
   const $=id=>document.getElementById(id),host=()=>globalThis.PySASGraphHost,cards=()=>globalThis.PySASSourceCards;
   const history=new History(),editors=new Map();let documentRoot=empty(),trail=[],model=documentRoot,snapshot=null,selected=null,selectedEdge=null,linkFrom=null,drawer=null,dirty=false,filename='',editRevision=0,generation=0,opened=false,activePage=false;
-  let selection=new Set(),focusedNode=null,lastRun=null,historyKey='';
+  let selection=new Set(),focusedNode=null,lastRun=null,historyKey='',contextPoint=null;
   const histories=new Map();
   const autoClickCard=$('graph-auto-click'),autoClickPad=$('graph-auto-click-pad');
   const autoClickStatus=$('graph-auto-click-status'),autoClickCount=$('graph-auto-click-count');
@@ -72,6 +147,7 @@
   let gesture=null,ignoreClick=false,loading=false,graphLoad=null,lastGroup='',lastEdit=0,pendingImport=null,connectionToken=0,connectionState='idle',connectionError='',setupCollapsed=false,setupDrag=null,refreshShared=false;
   const getTask=key=>[...model.setup,...model.nodes].find(n=>n.id===(key||selected));
   const isSetup=key=>model.setup.some(n=>n.id===key);
+  const copySelection=()=>isSetup(selected)?[selected]:[...selection];
   function message(text,bad=false,target='graph-status'){const e=$(target);e.textContent=text;e.hidden=!text;e.classList.toggle('is-error',bad);}
   function before(key=''){const now=Date.now(),group=JSON.stringify(trail)+key;if(!key||group!==lastGroup||now-lastEdit>700)history.push(documentRoot);lastGroup=group;lastEdit=now;}
   function changed(){dirty=true;editRevision++;updateStatus();}
@@ -132,12 +208,15 @@
     });
   }
   function historyForCards(){
-    if(!activePage||!snapshot?.token||!model.nodes.length){historyKey='';return new Map();}
-    const request={graph_id:documentRoot.id,cards:model.nodes.map(node=>({path:[...trail,node.id],name:node.name,kind:isGraph(node)?'graph':'task'}))};
+    if(!activePage||!snapshot?.token||!model.nodes.length){historyKey='';return [];}
+    const cards=[...levels(model,trail)].flatMap(({graph,path})=>graph.nodes
+      .filter(node=>path.length===trail.length||!isGraph(node))
+      .map(node=>({path:[...path,node.id],name:node.name,kind:isGraph(node)?'graph':'task'})));
+    const request={graph_id:documentRoot.id,cards};
     const key=historyKey=JSON.stringify(request);
     let entry=histories.get(key);
     if(!entry){
-      entry={cards:new Map(),next:0,waiting:false};histories.set(key,entry);
+      entry={cards:[],next:0,waiting:false};histories.set(key,entry);
       if(histories.size>30)histories.delete(histories.keys().next().value);
     }
     if(!entry.waiting&&Date.now()>=entry.next){
@@ -146,7 +225,7 @@
         try{
           if(!activePage||historyKey!==key)return;
           const result=await host().request('/api/task-graph-history',request);
-          entry.cards=new Map((result.cards||[]).map(record=>[record.path.at(-1),record]));
+          entry.cards=result.cards||[];
           entry.next=Date.now()+(result.loading?800:15000);
         }catch(_){entry.next=Date.now()+15000;}
         finally{
@@ -158,12 +237,22 @@
     return entry.cards;
   }
   function visibleRunTasks(activity){
-    const visible=new Map();
+    const visible=new Map(),timings=new Map();
+    function rememberTiming(path,elapsed,finished){
+      const key=JSON.stringify(path);
+      if(!timings.has(key)||finished>timings.get(key).finished)timings.set(key,{elapsed,finished});
+    }
     for(const command of activity){
       const tasks=cardTasks(command);
       for(const [key,task] of tasks){
         const path=taskPath(key,task);
-        if(path.length===trail.length+1&&isPrefix(trail,path))add(path.at(-1),task,command);
+        if(!isPrefix(trail,path))continue;
+        if(path.length===trail.length+1)add(path.at(-1),task,command);
+        else if(path.length>trail.length+1&&task.kind!=='graph'&&task.status==='SUCCESS'&&task.reused_elapsed==null){
+          const finished=task.finished??(task.started!=null&&task.elapsed!=null?
+            task.started+Math.max(0,task.elapsed-(task.elapsed_base||0)):command.started);
+          rememberTiming(path,task.elapsed,finished);
+        }
       }
       if(command.graph_card_scope&&command.graph_run_path?.length===trail.length+1&&isPrefix(trail,command.graph_run_path)){
         add(command.graph_run_path.at(-1),{...command,kind:'graph'},command);
@@ -188,12 +277,21 @@
       if(!previous||(live&&!previous.live))visible.set(id,{task,live,result,success,timestamp});
       else Object.assign(previous,{result,success});
     }
-    for(const [id,past] of historyForCards()){
-      const current=visible.get(id)||{};
+    for(const past of historyForCards()){
+      if(past.path.length!==trail.length+1){
+        if(past.success?.match==='card')rememberTiming(past.path,past.success.elapsed,past.success.finished);
+        continue;
+      }
+      const id=past.path.at(-1),current=visible.get(id)||{};
       const latest=past.latest;
       const showLatest=latest&&!current.live&&latest.finished>(current.timestamp||0);
       const success=(!current.success||past.success?.match==='card'&&past.success.finished>current.success.finished)?past.success:current.success;
       visible.set(id,{...current,task:showLatest?latest:current.task,result:(showLatest?latest:current.result)||success,success});
+    }
+    for(const node of model.nodes){
+      if(!isGraph(node))continue;
+      const elapsed=criticalPath(node.graph,[...trail,node.id],path=>timings.get(JSON.stringify(path))?.elapsed);
+      if(elapsed!==null)visible.set(node.id,{...visible.get(node.id),criticalElapsed:elapsed});
     }
     return visible;
   }
@@ -279,7 +377,9 @@
     $('graph-run').hidden=drawer==='task';$('graph-run').disabled=busy||!!errors.length;$('graph-run').title=errors[0]||'Run tasks after all their prerequisites succeed';
     $('graph-run-task').disabled=busy||isSetup(selected)||!selected||!!taskErrors.length;$('graph-run-task').title=taskErrors[0]||'Run only this card, including shared setup';
     const selectionErrors=runIssues([...selection],reservations);$('graph-run-selected').disabled=busy||!!selectionErrors.length;$('graph-run-selected').title=selectionErrors[0]||'Run exactly the selected tasks, respecting dependencies inside the selection';
-    $('graph-context-count').textContent=selection.size+' selected task'+(selection.size===1?'':'s');
+    $('graph-context-menu').querySelector('[data-graph-context="copy"]').disabled=!copySelection().length;
+    $('graph-context-menu').querySelector('[data-graph-context="paste"]').disabled=!!graphLoad;
+    $('graph-context-count').textContent=isSetup(selected)?'Shared setup card':selection.size+' selected task'+(selection.size===1?'':'s');
     const outside=new Set(model.edges.filter(e=>selection.has(e.to)&&!selection.has(e.from)).map(e=>e.from));
     const note=$('graph-context-menu').querySelector('.taskgraph-context-note');note.textContent=outside.size?`${outside.size} unselected prerequisite${outside.size===1?' is':'s are'} assumed available. Add dependencies to include them.`:'Shared setup included. Only selected tasks run.';
     for(const button of $('graph-context-menu').querySelectorAll('[data-graph-related],[data-graph-context="delete"]'))button.disabled=!selection.size;
@@ -297,14 +397,15 @@
     lastRun=activity.find(command=>!command.client_only)?.id||null;
     $('graph-inspect-run').hidden=!lastRun;
     $('graph-canvas-hint').textContent=linkFrom?`Choose the task that must wait for ${getTask(linkFrom)?.name}. Escape cancels.`:
-      'Arrows focus · Space selects · Ctrl + arrows move · Alt + arrows pan · Esc clears · Shift + F10 opens actions';
+      'Arrows focus · Space selects · Ctrl + arrows move · Alt + arrows pan · Ctrl + C / V copies and pastes · Esc clears · Shift + F10 opens actions';
     const nodesById=new Map(model.nodes.map(node=>[node.id,node]));
     for(const element of $('graph-nodes').children){
       const n=nodesById.get(element.dataset.graphNode);
       if(!n)continue;
       const errors=taskIssues(n),reading=editors.get(editorKey(n.id))?.busy();
       const entry=submittedTasks.get(n.id),submitted=entry?.task,success=entry?.success,state=element.querySelector('.taskgraph-node-status');
-      element.querySelector('[data-inspect-card]').hidden=!submittedTasks.get(n.id)?.result;
+      if(isGraph(n))showGraphTiming(element,n.graph,entry?.criticalElapsed);
+      element.querySelector('[data-inspect-card]').hidden=!entry?.result;
       element.classList.toggle('needs-definition',!!errors.length);
       element.classList.toggle('task-running',submitted?.status==='RUNNING');
       element.classList.toggle('task-preparing',!!submitted?.preparing&&submitted.status==='RUNNING');
@@ -334,10 +435,22 @@
   }
   function camera(){const v=model.viewport;$('graph-world').style.transform=`translate(${v.x}px, ${v.y}px) scale(${v.zoom})`;$('graph-zoom-reset').textContent=Math.round(v.zoom*100)+'%';$('graph-canvas').style.setProperty('--graph-grid-x',v.x+'px');$('graph-canvas').style.setProperty('--graph-grid-y',v.y+'px');$('graph-canvas').style.setProperty('--graph-grid-size',24*v.zoom+'px');}
   function renderEdges(){const nodes=new Map(model.nodes.map(n=>[n.id,n]));$('graph-edges').innerHTML='<defs><marker id="taskgraph-arrow" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto"><path d="M0,0 L8,4.5 L0,9" fill="currentColor"/></marker></defs>'+model.edges.map((e,i)=>`<path class="taskgraph-edge ${selectedEdge?.from===e.from&&selectedEdge?.to===e.to?'selected':''}" d="${edgePath(nodes.get(e.from),nodes.get(e.to),model.nodes,i)}" data-graph-edge="${i}" marker-end="url(#taskgraph-arrow)" tabindex="0" role="button" aria-label="${E(nodes.get(e.from).name+' is required by '+nodes.get(e.to).name)}"><title>${E(nodes.get(e.from).name+' → '+nodes.get(e.to).name)}</title></path>`).join('')+(gesture?.kind==='link'?`<path class="taskgraph-edge taskgraph-edge-preview" d="${edgePath(getTask(gesture.from),{x:gesture.worldX,y:gesture.worldY-HEIGHT/2})}"/>`:'');}
+  function graphDescription(graph){return `${graph.nodes.length} cards · ${graph.edges.length} links`;}
+  function showGraphTiming(element,graph,elapsed){
+    const summary=element.querySelector('.taskgraph-source-summary');
+    const description=graphDescription(graph);
+    const markup=elapsed==null?description+' · Double-click to open':
+      'Critical path '+host().timer({status:'SUCCESS',elapsed})+' · '+description;
+    if(summary.dataset.markup===markup)return;
+    summary.innerHTML=markup;
+    summary.dataset.markup=markup;
+    summary.title=elapsed==null?description+' · Double-click to open':
+      'Critical path: longest dependency chain using the latest successful time for each task. It can span separate attempts.';
+  }
   function renderCanvas(){
     const focus=document.activeElement?.closest('[data-graph-node]')?.dataset.graphNode;
     if(!model.nodes.some(n=>n.id===focusedNode))focusedNode=null;
-    $('graph-nodes').innerHTML=model.nodes.map(n=>{const group=isGraph(n),errors=taskIssues(n),description=group?`${n.graph.nodes.length} cards · ${n.graph.edges.length} links · Double-click to open`:n.rows.map(cards().summary).join(' → '),parents=model.edges.filter(e=>e.to===n.id).length;
+    $('graph-nodes').innerHTML=model.nodes.map(n=>{const group=isGraph(n),errors=taskIssues(n),description=group?graphDescription(n.graph)+' · Double-click to open':n.rows.map(cards().summary).join(' → '),parents=model.edges.filter(e=>e.to===n.id).length;
       return `<article class="taskgraph-node ${group?'taskgraph-group':''} ${selection.has(n.id)?'selected':''} ${linkFrom===n.id?'link-source':''}" data-graph-node="${E(n.id)}"><button type="button" class="taskgraph-port input-port" data-port="in" aria-label="Make ${E(n.name)} depend on another task" title="Prerequisite input"></button><button type="button" class="taskgraph-node-main" data-graph-focus tabindex="${(focusedNode||model.nodes[0]?.id)===n.id?'0':'-1'}" aria-pressed="${selection.has(n.id)}"><small>${group?'◇ GRAPH · '+n.graph.nodes.length+' CARD'+(n.graph.nodes.length===1?'':'S'):'TASK · '+n.rows.length+' SOURCE'+(n.rows.length===1?'':'S')}</small><strong>${E(n.name||'Untitled task')}</strong><span class="taskgraph-source-summary" title="${E(description)}">${E(description||'Add code to this task')}</span><span class="taskgraph-node-status ${errors.length?'':'ready'}">${errors.length?'○ Needs definition':'✓ Defined'}</span></button><div class="taskgraph-node-footer"><span>${parents?parents+' prerequisite'+(parents===1?'':'s'):'Starts when ready'}</span><div><button type="button" data-edit-task="${E(n.id)}">${group?'Edit':'Edit task ↗'}</button>${group?`<button type="button" data-open-graph="${E(n.id)}">Open graph ↗</button>`:''}<button type="button" data-inspect-card hidden aria-label="Inspect ${E(n.name)}">Inspect ↗</button></div></div><button type="button" class="taskgraph-port output-port" data-port="out" aria-label="Link from ${E(n.name)} to a dependent task" title="Drag to a dependent task, or click to link"></button></article>`;}).join('');
     for(const n of model.nodes){const element=$('graph-nodes').querySelector(`[data-graph-node="${n.id}"]`);element.style.left=n.x+'px';element.style.top=n.y+'px';}
     $('graph-empty').hidden=!!model.nodes.length;renderEdges();camera();updateStatus();if(focus)$('graph-nodes').querySelector(`[data-graph-node="${focus}"] [data-graph-focus]`)?.focus({preventScroll:true});
@@ -484,6 +597,60 @@
     else $('graph-canvas').focus({preventScroll:true});
   }
   function addTask(setup=false,parent=null,group=false){if(group&&trail.length>=8){message('Graphs can be nested up to 8 levels deep.',true);return;}if([...levels(documentRoot)].reduce((sum,level)=>sum+level.graph.nodes.length+level.graph.setup.length,0)>=1000){message('Use at most 1,000 cards across all graph levels.',true);return;}if((setup?model.setup.length:model.nodes.length)>=(setup?100:200)){message('This graph has reached its card limit.',true);return;}const v=model.viewport,rect=$('graph-canvas').getBoundingClientRect(),visibleWidth=(rect.width||1100)-(drawer?460:0),index=model.nodes.length;let x=Math.max(-19500,Math.min(19500,(Math.max(180,visibleWidth/2)-v.x)/v.zoom-WIDTH/2)),y=Math.max(-19500,Math.min(19500,(Math.max(270,(rect.height||800)/2)-v.y)/v.zoom-HEIGHT/2));if(parent){x=parent.x+WIDTH+110;y=parent.y;}else if(model.nodes.some(n=>Math.abs(n.x-x)<45&&Math.abs(n.y-y)<45)){x+=35*(index%4+1);y+=35*(index%4+1);}const n=group?graphCard('Graph '+(model.nodes.length+1),x,y):task(setup?'Shared setup '+(model.setup.length+1):'Task '+(model.nodes.length+1),x,y);change(()=>{model[setup?'setup':'nodes'].push(n);if(parent)model.edges.push({from:parent.id,to:n.id});});openDrawer('task',n.id);}
+  function copyMessage(count){
+    message(count===1?'Card copied.':count+' cards copied.');
+  }
+  async function copyFromMenu(){
+    const ids=copySelection(),text=copyCards(model,ids);
+    if(!text)return;
+    try{
+      await navigator.clipboard.writeText(text);
+      copyMessage(ids.length);
+    }catch(_){message('Clipboard access was blocked. Press Ctrl+C to copy the selected cards.',true);}
+  }
+  function pastePoint(){
+    const rect=canvas.getBoundingClientRect(),width=(rect.width||1100)-(drawer?460:0);
+    const point=worldPoint({clientX:rect.left+Math.max(180,width/2),clientY:rect.top+Math.max(270,(rect.height||800)/2)});
+    return {x:point.x-WIDTH/2,y:point.y-HEIGHT/2};
+  }
+  async function pasteCards(fragment,owner,point){
+    if(!activePage||model!==owner||graphLoad)return;
+    const job=beginGraphLoad('Pasting graph cards…');
+    try{
+      const {graph}=await host().request('/api/task-graph-refresh',{graph:fragment});
+      if(job!==graphLoad||!activePage||model!==owner)return;
+      const inserted=placeCards(documentRoot,trail,graph,point);
+      const ids=inserted.nodes.map(node=>node.id);
+      change(()=>{
+        model.nodes.push(...inserted.nodes);
+        model.setup.push(...inserted.setup);
+        model.edges.push(...inserted.edges);
+        selection=new Set(ids);
+        focusedNode=ids[0]||null;
+        selected=focusedNode||inserted.setup[0].id;
+        selectedEdge=null;
+        linkFrom=null;
+        hideDrawer();
+      });
+      if(focusedNode)focusNode(focusedNode);
+      else $('graph-setup-list').querySelector(`[data-graph-setup="${selected}"]`)?.focus({preventScroll:true});
+      const count=ids.length+inserted.setup.length;
+      message(count===1?'Card pasted.':count+' cards pasted.');
+    }catch(e){if(job===graphLoad&&model===owner)message(e.message,true);}
+    finally{endGraphLoad(job);}
+  }
+  async function pasteFromMenu(){
+    const owner=model,point=contextPoint||pastePoint();
+    let text;
+    try{text=await navigator.clipboard.readText();}
+    catch(_){message('Clipboard access was blocked. Press Ctrl+V on the graph to paste.',true);return;}
+    if(!activePage||model!==owner)return;
+    try{
+      const fragment=readCards(text);
+      if(fragment)await pasteCards(fragment,owner,point);
+      else message('Copy a PySAS graph card first.',true);
+    }catch(e){message(e.message,true);}
+  }
   function connect(from,to){try{link(model,from,to);change(()=>model.edges.push({from,to}));linkFrom=null;select(to);renderCanvas();message(`${getTask(to).name} now waits for ${getTask(from).name}.`);}catch(e){message(e.message,true);}}
   function deleteTask(all=false){if(!selected&&!selection.size)return;const keys=all&&selection.size?[...selection]:[selected];change(()=>{model.nodes=model.nodes.filter(n=>!keys.includes(n.id));model.setup=model.setup.filter(n=>!keys.includes(n.id));model.edges=model.edges.filter(e=>!keys.includes(e.from)&&!keys.includes(e.to));});for(const [key,editor] of editors){const path=JSON.parse(key);if(path.slice(0,trail.length).every((id,i)=>id===trail[i])&&keys.includes(path[trail.length])){editor.destroy();editors.delete(key);}}selection.clear();selected=null;selectedEdge=null;linkFrom=null;closeDrawer();renderCanvas();renderSetup();}
   function reset(next,openedFilename=''){
@@ -580,8 +747,11 @@
   function openContext(event,keyboard=false){
     event.preventDefault();
     const card=event.target.closest('[data-graph-node]');
-    const id=card?.dataset.graphNode||(keyboard?focusedNode:null);
-    if(id&&(keyboard?!selection.size:!selection.has(id)))select(id);
+    const setup=event.target.closest('[data-graph-setup]');
+    const id=card?.dataset.graphNode||(keyboard&&!setup?focusedNode:null);
+    if(setup)select(setup.dataset.graphSetup);
+    else if(id&&(keyboard?!selection.size:!selection.has(id)))select(id);
+    contextPoint=keyboard||setup?null:worldPoint(event);
     closeMenus();
     linkFrom=null;
     selectedEdge=null;
@@ -762,6 +932,8 @@
     else if(action==='open')enterGraph([...selection][0]);else if(action==='edit')openDrawer('task',[...selection][0]);
     else if(action==='inspect')inspectCard([...selection][0]);else if(action==='continue')continueCard([...selection][0]);
     else if(action==='delete')deleteTask(true);
+    else if(action==='copy'){focusCanvas();copyFromMenu();}
+    else if(action==='paste'){focusCanvas();pasteFromMenu();}
   });
   document.addEventListener('pointerdown',event=>{if(!activePage)return;const keep=event.target.closest('[data-keytip-menu],#graph-context-menu,#graph-file-menu');closeMenus(keep);},true);
   function menuOwner(el){return el.matches('summary')&&el.parentElement?.hasAttribute('data-keytip-menu')?el.parentElement.parentElement.closest('[data-keytip-menu]'):el.closest('[data-keytip-menu]');}
@@ -775,6 +947,9 @@
     if(next!==null&&items.length){event.preventDefault();event.stopPropagation();items[next].focus();}
   });
   canvas.addEventListener('contextmenu',event=>openContext(event));
+  $('graph-setup-list').addEventListener('contextmenu',event=>{
+    if(event.target.closest('[data-graph-setup]'))openContext(event);
+  });
   canvas.addEventListener('focusin',event=>{
     if(!event.target.matches('[data-graph-focus]'))return;
     const id=event.target.closest('[data-graph-node]').dataset.graphNode;
@@ -979,6 +1154,28 @@
         node.y=limitPosition(node.y+dy*distance);
       }
     },'move-'+targets.map(node=>node.id).join('-'));
+  });
+  function useGraphClipboard(event){
+    return activePage&&!event.defaultPrevented&&!globalThis.PySASKeys?.active&&
+      $('details-dialog').hidden&&!document.querySelector('dialog[open]')&&
+      !event.target.closest?.('input,textarea,select,[contenteditable]:not([contenteditable="false"])');
+  }
+  document.addEventListener('copy',event=>{
+    if(!useGraphClipboard(event)||!event.clipboardData||document.getSelection()?.isCollapsed===false)return;
+    const ids=copySelection(),text=copyCards(model,ids);
+    if(!text)return;
+    event.clipboardData.setData('text/plain',text);
+    event.preventDefault();
+    copyMessage(ids.length);
+  });
+  document.addEventListener('paste',event=>{
+    if(!useGraphClipboard(event))return;
+    try{
+      const fragment=readCards(event.clipboardData?.getData('text/plain'));
+      if(!fragment)return;
+      event.preventDefault();
+      pasteCards(fragment,model,pastePoint());
+    }catch(e){event.preventDefault();message(e.message,true);}
   });
   document.addEventListener('keydown',event=>{
     if(event.defaultPrevented||!activePage||globalThis.PySASKeys?.active||!$('details-dialog').hidden||document.querySelector('dialog[open]'))return;

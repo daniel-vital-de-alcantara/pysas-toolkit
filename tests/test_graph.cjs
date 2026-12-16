@@ -233,6 +233,93 @@ async function selectionFixture(t){
   return {...f,card,click,context,selected};
 }
 
+function graphClipboardEvent(window,target,type,clipboard){
+  const event=new window.Event(type,{bubbles:true,cancelable:true});
+  Object.defineProperty(event,'clipboardData',{value:{
+    getData:format=>format==='text/plain'?clipboard.text:'',
+    setData:(format,value)=>{assert.equal(format,'text/plain');clipboard.text=value;}
+  }});
+  target.dispatchEvent(event);
+  return event;
+}
+
+test('copy and paste retain only internal links and assign fresh IDs throughout a graph card',()=>{
+  const inner=h.graphCard('Nested',450,100);
+  inner.graph.nodes=[node('InnerA'),node('InnerB')];
+  inner.graph.edges=[{from:'InnerA',to:'InnerB'}];
+  const a=node('A',100,70);
+  Object.assign(a.rows[0],{source_kind:'inline',code:'%put original;',analysis:{lines:1}});
+  const original=graph([a,inner,node('Outside')],[{from:'A',to:inner.id},{from:inner.id,to:'Outside'}]);
+  const fragment=h.readCards(h.copyCards(original,['A',inner.id]));
+  assert.equal(fragment.nodes[0].rows[0].analysis,undefined);
+  assert.deepEqual(fragment.edges,[{from:'A',to:inner.id}]);
+
+  const pasted=h.placeCards(original,[inner.id],fragment,{x:200,y:300});
+  const [copy,nested]=pasted.nodes,[first,second]=nested.graph.nodes;
+  assert.deepEqual([copy.x,copy.y,nested.x,nested.y],[200,300,550,330]);
+  assert.equal(copy.rows[0].code,'%put original;');
+  assert.notEqual(copy.id,a.id);
+  assert.notEqual(copy.rows[0].id,a.rows[0].id);
+  assert.notEqual(nested.graph.id,inner.graph.id);
+  assert.notEqual(first.id,'InnerA');
+  assert.deepEqual(nested.graph.edges,[{from:first.id,to:second.id}]);
+  assert.deepEqual(pasted.edges,[{from:copy.id,to:nested.id}]);
+  assert.equal(inner.graph.nodes.length,2);
+  assert.equal(h.readCards('regular text'),null);
+});
+
+test('clipboard events and menus transfer cards between graph levels and separate workbenches',async t=>{
+  const origin=await selectionFixture(t),target=harness(t);
+  await target.start();
+  const clipboard={text:''};
+  Object.defineProperty(target.w.navigator,'clipboard',{value:{
+    readText:async()=>clipboard.text,writeText:async text=>{clipboard.text=text;}
+  }});
+  origin.click('A');
+  origin.click('B',{shiftKey:true});
+  assert.equal(graphClipboardEvent(origin.w,origin.card('A'),'copy',clipboard).defaultPrevented,true);
+
+  target.$('graph-add-graph').click();
+  target.$('graph-enter-group').click();
+  await settle(()=>target.$('graph-loading').hidden);
+  assert.equal(graphClipboardEvent(target.w,target.$('graph-canvas'),'paste',clipboard).defaultPrevented,true);
+  await settle(()=>target.nodes().length===2);
+  let group=(await target.save()).nodes[0];
+  const [a,b]=group.graph.nodes;
+  assert.equal(a.name,'A');
+  assert.notEqual(a.id,'A');
+  assert.deepEqual(group.graph.edges,[{from:a.id,to:b.id}]);
+
+  const menu=target.$('graph-context-menu');
+  const context=element=>element.dispatchEvent(new target.w.MouseEvent('contextmenu',{
+    bubbles:true,cancelable:true,clientX:480,clientY:430
+  }));
+  context(target.nodes()[0]);
+  menu.querySelector('[data-graph-context="copy"]').click();
+  await settle(()=>target.$('graph-status').textContent==='2 cards copied.');
+  target.$('graph-parent').click();
+  context(target.$('graph-canvas'));
+  menu.querySelector('[data-graph-context="paste"]').click();
+  await settle(()=>target.nodes().length===3);
+  assert.deepEqual((await target.save()).nodes.map(node=>node.name),[group.name,'A','B']);
+  target.$('graph-undo').click();
+  assert.equal(target.nodes().length,1);
+  assert.equal(target.requests.some(request=>request.url==='/api/submit'),false);
+});
+
+test('pasting into a text editor is left to the browser',async t=>{
+  const {w,$,start,add,nodes,requests}=harness(t);
+  await start();
+  add('Editor');
+  const value=graph([node('A')]);
+  const clipboard={text:h.copyCards(value,['A'])};
+  const field=$('graph-task-name');
+  assert.equal(graphClipboardEvent(w,field,'paste',clipboard).defaultPrevented,false);
+  assert.equal(graphClipboardEvent(w,field,'copy',clipboard).defaultPrevented,false);
+  assert.equal(nodes().length,1);
+  assert.equal(requests.some(request=>request.url==='/api/task-graph-refresh'),false);
+});
+
 test('right-click preserves a multi-selection and distinguishes immediate prerequisites from all dependencies',async t=>{
   const {$,click,context,selected}=await selectionFixture(t);
   click('E');context('E');assert.equal($('graph-context-menu').hidden,false);assert.match($('graph-context-count').textContent,/1 selected/);
@@ -455,6 +542,69 @@ test('Inspect opens the exact card folder and Continue targets a failed graph wh
   nodes()[0].querySelector('[data-inspect-card]').click();
   assert.equal(requests.at(-1).path,continued);
   assert.equal($('page-graph').hidden,false);
+});
+
+test('critical path follows dependencies through nested graphs and waits for every task timing',()=>{
+  const inner=h.graphCard('Stages');
+  inner.graph.nodes=[node('Extract'),node('Transform')];
+  inner.graph.edges=[{from:'Extract',to:'Transform'}];
+  const value=graph([inner,node('Transform'),node('Save')],[
+    {from:inner.id,to:'Save'},{from:'Transform',to:'Save'}
+  ]);
+  const elapsed=new Map([
+    ['Stages/'+inner.id+'/Extract',90],['Stages/'+inner.id+'/Transform',40],
+    ['Stages/Transform',100],['Stages/Save',30]
+  ]);
+  assert.equal(h.criticalPath(value,['Stages'],path=>elapsed.get(path.join('/'))),160);
+  elapsed.set('Stages/Transform',180);
+  assert.equal(h.criticalPath(value,['Stages'],path=>elapsed.get(path.join('/'))),210);
+  elapsed.delete('Stages/Transform');
+  assert.equal(h.criticalPath(value,['Stages'],path=>elapsed.get(path.join('/'))),null);
+  assert.equal(h.criticalPath(graph(),[],()=>0),null);
+});
+
+test('graph card shows the saved and live critical path separately from a partial attempt',async t=>{
+  const {w,$,snapshot,start,ref,nodes,upload,setImported,setDefer,requests}=harness(t);
+  await start();
+  const group=h.graphCard('Reports'),incomplete=h.graphCard('Incomplete');
+  group.id='Reports';
+  group.graph.nodes=[node('Extract'),node('Summarize'),node('Independent'),node('Save')];
+  group.graph.edges=[{from:'Extract',to:'Summarize'},{from:'Summarize',to:'Save'},{from:'Independent',to:'Save'}];
+  incomplete.id='Incomplete';
+  incomplete.graph.nodes=[node('Extract')];
+  const value=graph([group,incomplete]);
+  value.egp=ref('connection.egp');
+  const records=[
+    [['Reports'],30,500,'card'],
+    [['Reports','Extract'],90,250,'card'],
+    [['Reports','Summarize'],45,350,'card'],
+    [['Reports','Independent'],120,375,'card'],
+    [['Reports','Save'],30,500,'card'],
+    [['Incomplete','Extract'],600,500,'name']
+  ].map(([path,elapsed,finished,match])=>{
+    const success={status:'SUCCESS',elapsed,finished,match,path:'tasks/schedules/'+path.join('/')};
+    return {path,success,latest:match==='card'?success:null};
+  });
+  setDefer('/api/task-graph-history',()=>({cards:records}));
+  snapshot.now=600;
+  setImported(value);
+  await upload($('graph-import'),'reports.graph.json');
+  const summary=()=>nodes()[0]?.querySelector('.taskgraph-source-summary');
+  await settle(()=>summary()?.textContent.includes('Critical path'));
+  assert.match(summary().textContent,/Critical path 165s/);
+  assert.match(nodes()[0].querySelector('.taskgraph-node-status').textContent,/Last success 30s/);
+  assert.doesNotMatch(nodes()[1].textContent,/Critical path/);
+  const query=requests.find(request=>request.url==='/api/task-graph-history'&&request.data.graph_id===value.id);
+  assert.ok(query.data.cards.some(card=>card.path.join('/')==='Reports/Save'));
+
+  snapshot.commands=[
+    {id:'latest',action:'task-graph',graph_id:value.id,status:'SUCCESS',started:510,graph_run_path:['Reports'],
+      tasks:{save:{kind:'task',node_path:['Reports','Save'],status:'SUCCESS',elapsed:50,finished:560}}},
+    {id:'failed',action:'task-graph',graph_id:value.id,status:'FAILED',started:505,graph_run_path:['Reports'],
+      tasks:{extract:{kind:'task',node_path:['Reports','Extract'],status:'SAS_ERROR',elapsed:1,finished:506}}}
+  ];
+  w.PySASGraph.update(snapshot,'graph');
+  assert.match(summary().textContent,/Critical path 185s/);
 });
 
 test('reopening a graph shows its live card and saved success with elapsed time and date',async t=>{

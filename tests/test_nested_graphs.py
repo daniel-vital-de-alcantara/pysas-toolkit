@@ -191,6 +191,34 @@ class NestedGraphTests(unittest.TestCase):
         self.assertEqual(cards['new',]['success']['match'],'name');self.assertIsNone(cards['new',]['latest'])
         self.assertEqual(cards['G',]['latest']['status'],'FAILED');self.assertNotIn(('other',),cards)
 
+    def test_graph_history_includes_tasks_across_separate_partial_runs(self):
+        from unittest.mock import patch
+
+        value = copy.deepcopy(self.value)
+        value['nodes'] = [self.group('G', [fixtures.task('Extract'), fixtures.task('Save')],
+                                     edges=[{'from': 'Extract', 'to': 'Save'}])]
+        value['edges'] = []
+        for key, began, elapsed in [('Extract', 100, 120), ('Save', 1000, 30)]:
+            folder, _, _ = graph.prepare(self.app, value, task_ids=[key], graph_path=['G'])
+            self.assertEqual(self.run_graph(folder, lambda p, s, d, **o: self.output(d))[0], 0)
+            result = self.result(folder)
+            for record in result['tasks']:
+                record.update(started=began, elapsed=elapsed)
+            (folder/'graph-result.json').write_text(json.dumps(result), encoding='utf-8')
+
+        queries = [
+            dict(path=['G'], name='G', kind='graph'),
+            *[dict(path=['G', key], name=key, kind='task') for key in ('Extract', 'Save')],
+            *[dict(path=['Other', f'Task{i}'], name=f'Task{i}', kind='task') for i in range(200)],
+        ]
+        with patch.object(self.app, 'cached_listing', side_effect=lambda name, load, ttl: load()):
+            results = graph.card_history(self.app, dict(graph_id=value['id'], cards=queries))
+        successes = {tuple(card['path']): card['success'] for card in results['cards']}
+        self.assertEqual(successes['G',]['elapsed'], 30)
+        self.assertEqual(successes['G', 'Extract']['elapsed'], 120)
+        self.assertEqual(successes['G', 'Save']['elapsed'], 30)
+        self.assertTrue(all(success['match'] == 'card' for success in successes.values()))
+
     def test_continue_failed_card_retains_successes_and_inspects_nested_artifacts(self):
         import os
         from types import SimpleNamespace

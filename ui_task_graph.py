@@ -602,7 +602,7 @@ def saved_results(app):
 def card_history(app, data):
     graph_id = identifier(data.get('graph_id'))
     cards = data.get('cards')
-    if not isinstance(cards, list) or len(cards) > 200: raise ValueError('Choose cards from a single graph level.')
+    if not isinstance(cards, list) or len(cards) > MAX_CARDS: raise ValueError('Choose at most 1,000 graph cards.')
     queries = []
     for card in cards:
         if not isinstance(card, dict): raise ValueError('Choose a valid card.')
